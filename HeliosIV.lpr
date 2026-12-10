@@ -46,7 +46,7 @@ uses
   uDarkControls,
   uInspectorController,
   uLogConsoleController,
-  uMainForm;
+  uMainForm, UnitAbout;
 
 {$R *.res}
 
@@ -79,6 +79,7 @@ begin
   Application.Scaled:=True;
     Application.Initialize;
     Application.CreateForm(TMainForm, MainForm);
+    Application.CreateForm( TFormAbout, FormAbout) ;
     Application.Run;
   finally
     timeEndPeriod(1);
