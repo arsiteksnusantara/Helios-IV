@@ -2,7 +2,8 @@
 HELIOS-IV is a 2D real-time space station management simulator where every action has a strict thermodynamic and logistical consequence. As the Flight Operations Director, you must keep the crew alive, maintain structural integrity, and fulfill scientific contracts while managing the extreme day/night orbital cycles of Low Earth Orbit (LEO).
 
 
-<img width="955" height="495" alt="image" src="https://github.com/user-attachments/assets/0c76647a-b40a-4e0c-8507-6dee26cca16f" />
+![Uploading image.png…]()
+
 
 ---
 
