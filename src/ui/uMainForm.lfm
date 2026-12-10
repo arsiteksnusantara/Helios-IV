@@ -4,8 +4,8 @@ object MainForm: TMainForm
   Top = 80
   Width = 1440
   Caption = 'HELIOS-IV // Orbital Station Operations Simulator'
-  ClientHeight = 820
-  ClientWidth = 1440
+  ClientHeight = 749
+  ClientWidth = 1370
   Color = 1576970
   Constraints.MinHeight = 640
   Constraints.MinWidth = 1024
@@ -14,6 +14,7 @@ object MainForm: TMainForm
   Font.Height = -12
   Font.Name = 'Segoe UI'
   KeyPreview = True
+  Menu = MainMenu1
   ParentDoubleBuffered = False
   Position = poScreenCenter
   LCLVersion = '4.8.0.0'
@@ -38,80 +39,9 @@ object MainForm: TMainForm
     ParentDoubleBuffered = False
     TabOrder = 0
   end
-  object pnlBottomDock: TPanel
-    Left = 0
-    Height = 168
-    Top = 581
-    Width = 1370
-    Align = alBottom
-    BevelOuter = bvNone
-    ClientHeight = 168
-    ClientWidth = 1370
-    Color = 1576970
-    Constraints.MinHeight = 136
-    DoubleBuffered = False
-    ParentBackground = False
-    ParentColor = False
-    ParentDoubleBuffered = False
-    TabOrder = 1
-    object pnlChartHost: TPanel
-      Left = 915
-      Height = 168
-      Top = 0
-      Width = 455
-      Align = alClient
-      BevelOuter = bvNone
-      ClientHeight = 168
-      ClientWidth = 455
-      Color = 2233870
-      Constraints.MinWidth = 300
-      DoubleBuffered = False
-      ParentBackground = False
-      ParentColor = False
-      ParentDoubleBuffered = False
-      TabOrder = 0
-      object pbTelemetryChart: TPaintBox
-        Left = 0
-        Height = 168
-        Top = 0
-        Width = 455
-        Align = alClient
-        OnMouseLeave = pbTelemetryChartMouseLeave
-        OnMouseMove = pbTelemetryChartMouseMove
-        OnPaint = pbTelemetryChartPaint
-      end
-    end
-    object pnlLogHost: TPanel
-      Left = 0
-      Height = 168
-      Top = 0
-      Width = 915
-      Align = alLeft
-      BevelOuter = bvNone
-      Color = 2233870
-      Constraints.MinWidth = 320
-      DoubleBuffered = False
-      ParentBackground = False
-      ParentColor = False
-      ParentDoubleBuffered = False
-      TabOrder = 1
-    end
-  end
-  object splBottom: TSplitter
-    Cursor = crVSplit
-    Left = 0
-    Height = 5
-    Top = 576
-    Width = 1370
-    Align = alBottom
-    Color = 2759698
-    MinSize = 136
-    ParentColor = False
-    ResizeAnchor = akBottom
-  end
   object pnlRightDock: TPanel
     Left = 1005
-    Height = 522
+    Height = 695
     Top = 54
     Width = 365
     Align = alRight
@@ -123,11 +53,11 @@ object MainForm: TMainForm
     ParentBackground = False
     ParentColor = False
     ParentDoubleBuffered = False
-    TabOrder = 2
+    TabOrder = 1
   end
   object splRight: TSplitter
     Left = 1000
-    Height = 522
+    Height = 695
     Top = 54
     Width = 5
     Align = alRight
@@ -138,25 +68,84 @@ object MainForm: TMainForm
   end
   object pnlViewportHost: TPanel
     Left = 0
-    Height = 522
+    Height = 695
     Top = 54
     Width = 1000
     Align = alClient
     BevelOuter = bvNone
-    ClientHeight = 522
+    ClientHeight = 695
     ClientWidth = 1000
     Color = 1576970
     DoubleBuffered = False
     ParentBackground = False
     ParentColor = False
     ParentDoubleBuffered = False
-    TabOrder = 3
+    TabOrder = 2
+    object pnlBottomDock: TPanel
+      Left = 0
+      Height = 150
+      Top = 545
+      Width = 1000
+      Align = alBottom
+      BevelOuter = bvNone
+      ClientHeight = 150
+      ClientWidth = 1000
+      Color = 1576970
+      Constraints.MinHeight = 136
+      DoubleBuffered = False
+      ParentBackground = False
+      ParentColor = False
+      ParentDoubleBuffered = False
+      TabOrder = 0
+      object pnlChartHost: TPanel
+        Left = 915
+        Height = 150
+        Top = 0
+        Width = 300
+        Align = alClient
+        BevelOuter = bvNone
+        ClientHeight = 150
+        ClientWidth = 300
+        Color = 2233870
+        Constraints.MinWidth = 300
+        DoubleBuffered = False
+        ParentBackground = False
+        ParentColor = False
+        ParentDoubleBuffered = False
+        TabOrder = 0
+        object pbTelemetryChart: TPaintBox
+          Left = 0
+          Height = 150
+          Top = 0
+          Width = 300
+          Align = alClient
+          OnMouseLeave = pbTelemetryChartMouseLeave
+          OnMouseMove = pbTelemetryChartMouseMove
+          OnPaint = pbTelemetryChartPaint
+        end
+      end
+      object pnlLogHost: TPanel
+        Left = 0
+        Height = 150
+        Top = 0
+        Width = 915
+        Align = alLeft
+        BevelOuter = bvNone
+        Color = 2233870
+        Constraints.MinWidth = 320
+        DoubleBuffered = False
+        ParentBackground = False
+        ParentColor = False
+        ParentDoubleBuffered = False
+        TabOrder = 1
+      end
+    end
     object pbViewport: TPaintBox
       Left = 0
       Height = 522
       Top = 0
       Width = 1000
-      Align = alClient
+      Align = alTop
       OnDblClick = pbViewportDblClick
       OnMouseDown = pbViewportMouseDown
       OnMouseMove = pbViewportMouseMove
@@ -178,5 +167,32 @@ object MainForm: TMainForm
     OnTimer = tmrHudSyncTimer
     Left = 80
     Top = 76
+  end
+  object MainMenu1: TMainMenu
+    Left = 411
+    Top = 383
+    object MenuItem1: TMenuItem
+      Caption = 'Application'
+      object mnTerminate: TMenuItem
+        Caption = 'Exit'
+        OnClick = mnTerminateClick
+      end
+    end
+    object MenuItem2: TMenuItem
+      Caption = 'Help'
+      object MenuItem3: TMenuItem
+        Caption = 'Tutorial ID'
+      end
+      object mnHelp: TMenuItem
+        Caption = 'Tutorial EN'
+      end
+      object Separator1: TMenuItem
+        Caption = '-'
+      end
+      object mnAbout: TMenuItem
+        Caption = 'About Me'
+        OnClick = mnAboutClick
+      end
+    end
   end
 end

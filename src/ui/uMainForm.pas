@@ -16,7 +16,7 @@ uses
   Dialogs,
   ExtCtrls,
   StdCtrls,
-  LCLType,
+  LCLType, Menus,
   uConstants,
   uTypes,
   uSimSnapshot,
@@ -33,6 +33,7 @@ uses
   uDPIHelper,
   uDarkControls,
   uInspectorController,
+  UnitAbout,
   uLogConsoleController;
 
 type
@@ -51,16 +52,23 @@ type
     TTelemetryChartRenderer), lock-free snapshot ingestion, zero-allocation
     HUD updates, Per-Monitor DPI scaling, and contextual mission drawers. }
   TMainForm = class(TForm)
-    pnlTopBar: TPanel;
+    MainMenu1: TMainMenu;
+    MenuItem1: TMenuItem;
+    MenuItem2: TMenuItem;
+    MenuItem3: TMenuItem;
+    mnAbout: TMenuItem;
+    mnHelp: TMenuItem;
+    mnTerminate: TMenuItem;
+    pbTelemetryChart: TPaintBox;
+    pbViewport: TPaintBox;
     pnlBottomDock: TPanel;
     pnlChartHost: TPanel;
-    pbTelemetryChart: TPaintBox;
     pnlLogHost: TPanel;
-    splBottom: TSplitter;
+    pnlTopBar: TPanel;
     pnlRightDock: TPanel;
+    Separator1: TMenuItem;
     splRight: TSplitter;
     pnlViewportHost: TPanel;
-    pbViewport: TPaintBox;
     tmrRender: TTimer;
     tmrHudSync: TTimer;
     procedure FormCreate(Sender: TObject);
@@ -69,6 +77,8 @@ type
     procedure FormResize(Sender: TObject);
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
     procedure FormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure mnAboutClick( Sender: TObject) ;
+    procedure mnTerminateClick( Sender: TObject) ;
     procedure pbViewportPaint(Sender: TObject);
     procedure pbViewportMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
     procedure pbViewportMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
@@ -338,7 +348,7 @@ begin
   DPI.InitForControl(Self);
   // Blueprint layout: Telemetry Trend Chart (left) | Event Log (right)
   pnlChartHost.Align := alLeft;
-  pnlChartHost.Width := Max(DPI.Px(400), (ClientWidth * 49) div 100);
+  pnlChartHost.Width := Max(DPI.Px(400), (ClientWidth * 39) div 100);
   pnlLogHost.Align   := alClient;
 end;
 
@@ -1811,6 +1821,17 @@ begin
         Key := 0;
       end;
   end;
+end;
+
+procedure TMainForm.mnAboutClick( Sender: TObject) ;
+begin
+  FormAbout.ShowModal;
+end;
+
+procedure TMainForm.mnTerminateClick( Sender: TObject) ;
+begin
+  FormDestroy(sender);
+  Application.Terminate;
 end;
 
 procedure TMainForm.pbViewportPaint(Sender: TObject);
