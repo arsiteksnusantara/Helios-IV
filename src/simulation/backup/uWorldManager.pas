@@ -113,25 +113,25 @@ type
       var ASnap: TSimSnapshot
     );
 
-    // Command execution handlers
-    procedure CmdSetTimeScale(AScale: Integer);
-    procedure CmdToggleModulePower(AModuleUID: Integer; AEnabled: Boolean);
-    procedure CmdSetBulkheadState(ABulkheadID: Integer; AIsOpen: Boolean);
-    procedure CmdSetCoolantPump(AModuleUID: Integer; AThrottle: Double);
-    procedure CmdSetSolarAngle(AModuleUID: Integer; AAngleDeg: Single);
-    procedure CmdToggleSolarAutoTrack(AModuleUID: Integer; AAutoTrack: Boolean);
-    procedure CmdToggleFoldModule(AModuleUID: Integer; AFolded: Boolean);
-    procedure CmdAssignCrewRepair(ACrewID, ATargetModuleUID: Integer);
-    procedure CmdAssignCrewResearch(ACrewID, AProjectID: Integer);
-    procedure CmdShelterAllCrew;
-    procedure CmdSetAutoShedPriority(APriority: TAutoShedPriority);
-    procedure CmdExecuteReboost(ATargetAltKm: Double);
-    procedure CmdExecuteDebrisAvoidance;
-    procedure CmdConfirmCargoResupply;
-    procedure CmdResolveCargoDelay(AEmergencyLaunch: Boolean);
-    procedure CmdInstallModule(AModuleTypeOrd, AGridX, AGridY: Integer);
-    procedure CmdStartResearchProject(AProjectID: Integer);
-    procedure CmdEnableEndlessMode;
+    // Command execution handlers (prefixed Do* to avoid shadowing TSimCommandType enum)
+    procedure DoSetTimeScale(AScale: Integer);
+    procedure DoToggleModulePower(AModuleUID: Integer; AEnabled: Boolean);
+    procedure DoSetBulkheadState(ABulkheadID: Integer; AIsOpen: Boolean);
+    procedure DoSetCoolantPump(AModuleUID: Integer; AThrottle: Double);
+    procedure DoSetSolarAngle(AModuleUID: Integer; AAngleDeg: Single);
+    procedure DoToggleSolarAutoTrack(AModuleUID: Integer; AAutoTrack: Boolean);
+    procedure DoToggleFoldModule(AModuleUID: Integer; AFolded: Boolean);
+    procedure DoAssignCrewRepair(ACrewID, ATargetModuleUID: Integer);
+    procedure DoAssignCrewResearch(ACrewID, AProjectID: Integer);
+    procedure DoShelterAllCrew;
+    procedure DoSetAutoShedPriority(APriority: TAutoShedPriority);
+    procedure DoExecuteReboost(ATargetAltKm: Double);
+    procedure DoExecuteDebrisAvoidance;
+    procedure DoConfirmCargoResupply;
+    procedure DoResolveCargoDelay(AEmergencyLaunch: Boolean);
+    procedure DoInstallModule(AModuleTypeOrd, AGridX, AGridY: Integer);
+    procedure DoStartResearchProject(AProjectID: Integer);
+    procedure DoEnableEndlessMode;
   public
     constructor Create(AConfigLoader: TConfigLoader);
     destructor Destroy; override;
@@ -1028,7 +1028,7 @@ begin
   ASnap.CompletedExperiments := CompCount;
 end;
 
-procedure TWorldManager.CmdSetTimeScale(AScale: Integer);
+procedure TWorldManager.DoSetTimeScale(AScale: Integer);
 begin
   if AScale <= TIME_SCALE_PAUSE then
   begin
@@ -1049,7 +1049,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdToggleModulePower(AModuleUID: Integer; AEnabled: Boolean);
+procedure TWorldManager.DoToggleModulePower(AModuleUID: Integer; AEnabled: Boolean);
 var
   ModEnt: TModuleEntity;
 begin
@@ -1068,7 +1068,7 @@ begin
   );
 end;
 
-procedure TWorldManager.CmdSetBulkheadState(ABulkheadID: Integer; AIsOpen: Boolean);
+procedure TWorldManager.DoSetBulkheadState(ABulkheadID: Integer; AIsOpen: Boolean);
 begin
   if FStation.SetBulkheadOpen(ABulkheadID, AIsOpen) then
     EmitAlert(
@@ -1078,7 +1078,7 @@ begin
     );
 end;
 
-procedure TWorldManager.CmdSetCoolantPump(AModuleUID: Integer; AThrottle: Double);
+procedure TWorldManager.DoSetCoolantPump(AModuleUID: Integer; AThrottle: Double);
 var
   ModEnt: TModuleEntity;
 begin
@@ -1087,7 +1087,7 @@ begin
     ModEnt.SetPumpThrottle(AThrottle, FBalancing);
 end;
 
-procedure TWorldManager.CmdSetSolarAngle(AModuleUID: Integer; AAngleDeg: Single);
+procedure TWorldManager.DoSetSolarAngle(AModuleUID: Integer; AAngleDeg: Single);
 var
   ModEnt: TModuleEntity;
 begin
@@ -1099,7 +1099,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdToggleSolarAutoTrack(AModuleUID: Integer; AAutoTrack: Boolean);
+procedure TWorldManager.DoToggleSolarAutoTrack(AModuleUID: Integer; AAutoTrack: Boolean);
 var
   ModEnt: TModuleEntity;
 begin
@@ -1108,7 +1108,7 @@ begin
     ModEnt.SetSolarAutoTrack(AAutoTrack);
 end;
 
-procedure TWorldManager.CmdToggleFoldModule(AModuleUID: Integer; AFolded: Boolean);
+procedure TWorldManager.DoToggleFoldModule(AModuleUID: Integer; AFolded: Boolean);
 var
   ModEnt: TModuleEntity;
 begin
@@ -1125,7 +1125,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdAssignCrewRepair(ACrewID, ATargetModuleUID: Integer);
+procedure TWorldManager.DoAssignCrewRepair(ACrewID, ATargetModuleUID: Integer);
 var
   CrewEnt: TCrewEntity;
   TgtMod: TModuleEntity;
@@ -1164,7 +1164,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdAssignCrewResearch(ACrewID, AProjectID: Integer);
+procedure TWorldManager.DoAssignCrewResearch(ACrewID, AProjectID: Integer);
 var
   ProjIdx: Integer;
   LabMod: TModuleEntity;
@@ -1208,7 +1208,7 @@ begin
     end;
 end;
 
-procedure TWorldManager.CmdShelterAllCrew;
+procedure TWorldManager.DoShelterAllCrew;
 var
   ShelterUID, I: Integer;
 begin
@@ -1222,12 +1222,12 @@ begin
   EmitAlert(asInfo, 'INFO: All crew ordered to radiation shelter.', ShelterUID);
 end;
 
-procedure TWorldManager.CmdSetAutoShedPriority(APriority: TAutoShedPriority);
+procedure TWorldManager.DoSetAutoShedPriority(APriority: TAutoShedPriority);
 begin
   FAutoShedPriority := APriority;
 end;
 
-procedure TWorldManager.CmdExecuteReboost(ATargetAltKm: Double);
+procedure TWorldManager.DoExecuteReboost(ATargetAltKm: Double);
 begin
   if FGNC.StartReboost(FStation, ATargetAltKm, FBalancing) then
   begin
@@ -1238,7 +1238,7 @@ begin
     EmitAlert(asWarning, 'WARNING: Reboost unavailable (check thrusters online and hydrazine fuel).', 1);
 end;
 
-procedure TWorldManager.CmdExecuteDebrisAvoidance;
+procedure TWorldManager.DoExecuteDebrisAvoidance;
 var
   BonusKm: Double;
 begin
@@ -1256,7 +1256,7 @@ begin
     EmitAlert(asWarning, 'WARNING: Debris avoidance burn failed — insufficient hydrazine or thrusters offline.', 1);
 end;
 
-procedure TWorldManager.CmdConfirmCargoResupply;
+procedure TWorldManager.DoConfirmCargoResupply;
 begin
   if FSimElapsedSec >= FNextCargoArrivalSec then
   begin
@@ -1266,7 +1266,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdResolveCargoDelay(AEmergencyLaunch: Boolean);
+procedure TWorldManager.DoResolveCargoDelay(AEmergencyLaunch: Boolean);
 begin
   if not FCargoDelayPending then
     Exit;
@@ -1296,7 +1296,7 @@ begin
   end;
 end;
 
-procedure TWorldManager.CmdInstallModule(AModuleTypeOrd, AGridX, AGridY: Integer);
+procedure TWorldManager.DoInstallModule(AModuleTypeOrd, AGridX, AGridY: Integer);
 var
   MT: TModuleType;
   AddedMod: TModuleEntity;
@@ -1315,7 +1315,7 @@ begin
     );
 end;
 
-procedure TWorldManager.CmdStartResearchProject(AProjectID: Integer);
+procedure TWorldManager.DoStartResearchProject(AProjectID: Integer);
 var
   I: Integer;
   LabMod: TModuleEntity;
@@ -1354,7 +1354,7 @@ begin
     end;
 end;
 
-procedure TWorldManager.CmdEnableEndlessMode;
+procedure TWorldManager.DoEnableEndlessMode;
 begin
   FMissionState := msEndless;
   FIsPaused := False;
@@ -1366,24 +1366,24 @@ end;
 procedure TWorldManager.ExecuteCommand(const ACmd: TSimCommand);
 begin
   case ACmd.CmdType of
-    cmdSetTimeScale:          CmdSetTimeScale(ACmd.IntParam1);
-    cmdToggleModulePower:     CmdToggleModulePower(ACmd.TargetUID, ACmd.BoolParam);
-    cmdSetBulkheadState:      CmdSetBulkheadState(ACmd.TargetUID, ACmd.BoolParam);
-    cmdSetCoolantPump:        CmdSetCoolantPump(ACmd.TargetUID, ACmd.FloatParam);
-    cmdSetSolarAngle:         CmdSetSolarAngle(ACmd.TargetUID, Single(ACmd.FloatParam));
-    cmdToggleSolarAutoTrack:  CmdToggleSolarAutoTrack(ACmd.TargetUID, ACmd.BoolParam);
-    cmdToggleFoldModule:      CmdToggleFoldModule(ACmd.TargetUID, ACmd.BoolParam);
-    cmdAssignCrewRepair:      CmdAssignCrewRepair(ACmd.TargetUID, ACmd.IntParam1);
-    cmdAssignCrewResearch:    CmdAssignCrewResearch(ACmd.TargetUID, ACmd.IntParam1);
-    cmdShelterAllCrew:        CmdShelterAllCrew;
-    cmdSetAutoShedPriority:   CmdSetAutoShedPriority(TAutoShedPriority(ACmd.IntParam1));
-    cmdExecuteReboost:        CmdExecuteReboost(ACmd.FloatParam);
-    cmdExecuteDebrisAvoidance: CmdExecuteDebrisAvoidance;
-    cmdConfirmCargoResupply:  CmdConfirmCargoResupply;
-    cmdResolveCargoDelay:     CmdResolveCargoDelay(ACmd.BoolParam);
-    cmdInstallModule:         CmdInstallModule(ACmd.IntParam2, ACmd.IntParam1, Round(ACmd.FloatParam));
-    cmdStartResearchProject:  CmdStartResearchProject(ACmd.TargetUID);
-    cmdEnableEndlessMode:     CmdEnableEndlessMode;
+    cmdSetTimeScale:           DoSetTimeScale(ACmd.IntParam1);
+    cmdToggleModulePower:      DoToggleModulePower(ACmd.TargetUID, ACmd.BoolParam);
+    cmdSetBulkheadState:       DoSetBulkheadState(ACmd.TargetUID, ACmd.BoolParam);
+    cmdSetCoolantPump:         DoSetCoolantPump(ACmd.TargetUID, ACmd.FloatParam);
+    cmdSetSolarAngle:          DoSetSolarAngle(ACmd.TargetUID, Single(ACmd.FloatParam));
+    cmdToggleSolarAutoTrack:   DoToggleSolarAutoTrack(ACmd.TargetUID, ACmd.BoolParam);
+    cmdToggleFoldModule:       DoToggleFoldModule(ACmd.TargetUID, ACmd.BoolParam);
+    cmdAssignCrewRepair:       DoAssignCrewRepair(ACmd.TargetUID, ACmd.IntParam1);
+    cmdAssignCrewResearch:     DoAssignCrewResearch(ACmd.TargetUID, ACmd.IntParam1);
+    cmdShelterAllCrew:         DoShelterAllCrew;
+    cmdSetAutoShedPriority:    DoSetAutoShedPriority(TAutoShedPriority(ACmd.IntParam1));
+    cmdExecuteReboost:         DoExecuteReboost(ACmd.FloatParam);
+    cmdExecuteDebrisAvoidance: DoExecuteDebrisAvoidance;
+    cmdConfirmCargoResupply:   DoConfirmCargoResupply;
+    cmdResolveCargoDelay:      DoResolveCargoDelay(ACmd.BoolParam);
+    cmdInstallModule:          DoInstallModule(ACmd.IntParam2, ACmd.IntParam1, Round(ACmd.FloatParam));
+    cmdStartResearchProject:   DoStartResearchProject(ACmd.TargetUID);
+    cmdEnableEndlessMode:      DoEnableEndlessMode;
   end;
 end;
 

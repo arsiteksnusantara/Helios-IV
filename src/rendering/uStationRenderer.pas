@@ -1391,7 +1391,7 @@ begin
   if not FSprites.IsInitialized then
     FSprites.Initialize;
 
-  if not FLayerCache.PrepareFrame(AWidth, AHeight, ASnap, FCamera, FShowGrid) then
+  if not FLayerCache.PrepareFrame(AWidth, AHeight, ASnap, FCamera, FShowGrid, FAnimTimeSec) then
     Exit;
 
   BackDC := FLayerCache.BackBufferDC;

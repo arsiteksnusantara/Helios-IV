@@ -9,12 +9,25 @@ uses
 
 const
   // ===========================================================================
-  // Application Metadata
+  // Application Metadata & Schema Versions
   // ===========================================================================
   APP_TITLE            = 'HELIOS-IV: Orbital Station Operations Control';
   APP_SHORT_NAME       = 'HELIOS-IV';
-  APP_VERSION          = '1.0.0-MVP';
+  APP_VERSION          = '1.1.0';
+  {$IFDEF CPUX86_64}
+  APP_TARGET_ARCH      = 'Win64-x86_64';
+  {$ELSE}
   APP_TARGET_ARCH      = 'Win32-i386';
+  {$ENDIF}
+
+  CONFIG_SCHEMA_VERSION = 2;
+  DB_SCHEMA_VERSION     = 2;
+  AUTOSAVE_SLOT_ID      = 0;
+  MIN_SAVE_SLOT_ID      = 0;
+  MAX_SAVE_SLOT_ID      = 10;
+
+  // Internal compile-time salt for salted SHA-256 config & save integrity checks
+  INTEGRITY_SALT_TOKEN  = 'H4-ORB-9F2A-7C4E-81B0-3D6F';
 
   // ===========================================================================
   // Relative Asset & Configuration Paths (Resolved from executable directory)
@@ -48,7 +61,7 @@ const
   AUDIO_SFX_UI_TOGGLE  = 'sfx_ui_toggle.wav';
 
   // ===========================================================================
-  // Fixed Array Bounds (Zero-Allocation Flat Snapshots for Win32 L1/L2 Cache)
+  // Fixed Array Bounds (Zero-Allocation Flat Snapshots for L1/L2 Cache)
   // ===========================================================================
   MAX_STATION_MODULES   = 16;
   MAX_BULKHEADS         = 24;
@@ -110,6 +123,8 @@ const
   DEF_CONTRACT_DAYS         = 30;
   DEF_MIN_SAFETY_WIN_PCT    = 85.0;
   DEF_TARGET_EXPERIMENTS    = 5;
+  DEF_MAX_SCORE             = 1000;
+  DEF_INIT_SCORE            = 900;
   DEF_DEORBIT_ALT_KM        = 250.0;
   DEF_NOMINAL_ALT_KM        = 420.0;
   DEF_SAFE_MIN_ALT_KM       = 380.0;
@@ -119,24 +134,72 @@ const
   DEF_SUNLIT_DURATION_SEC   = 3300.0; // 55 min
   DEF_ECLIPSE_DURATION_SEC  = 2100.0; // 35 min
 
-  DEF_CABIN_TEMP_INIT_C     = 21.4;
-  DEF_CABIN_TEMP_MIN_C      = 18.0;
-  DEF_CABIN_TEMP_MAX_C      = 26.0;
-  DEF_COOLANT_MAX_C         = 65.0;
-  DEF_BATTERY_OVERHEAT_C    = 45.0;
-  DEF_BATTERY_LOW_SOC_PCT   = 30.0;
+  // EPS & Thermal Fallbacks
+  DEF_BATT_CHARGE_EFF           = 0.90;
+  DEF_BATTERY_OVERHEAT_C        = 45.0;
+  DEF_BATTERY_OVERHEAT_DERATE   = 0.60;
+  DEF_BATTERY_LOW_SOC_PCT       = 30.0;
+  DEF_SOLAR_FOLDED_MULT         = 0.15;
+  DEF_BLACKOUT_FATAL_GRACE_SEC  = 1800.0;
 
-  DEF_PRESSURE_INIT_KPA     = 101.2;
-  DEF_PRESSURE_MIN_KPA      = 98.0;
-  DEF_PRESSURE_MAX_KPA      = 103.0;
-  DEF_PRESSURE_HYPOXIA_KPA  = 70.0;
-  DEF_PRESSURE_SUIT_KPA     = 60.0;
-  DEF_PRESSURE_FATAL_KPA    = 40.0;
-  DEF_O2_PARTIAL_INIT_KPA   = 21.1;
-  DEF_CO2_INIT_PPM          = 680.0;
-  DEF_CO2_WARN_PPM          = 1000.0;
-  DEF_CO2_PENALTY_PPM       = 3000.0;
-  DEF_CO2_FATAL_PPM         = 5000.0;
+  DEF_HEAT_CAPACITY_100M3       = 0.16;
+  DEF_CABIN_TEMP_INIT_C         = 21.4;
+  DEF_CABIN_TEMP_MIN_C          = 18.0;
+  DEF_CABIN_TEMP_MAX_C          = 26.0;
+  DEF_CABIN_TEMP_FATAL_MIN_C    = 2.0;
+  DEF_CABIN_TEMP_FATAL_MAX_C    = 55.0;
+  DEF_CABIN_TEMP_FATAL_GRACE_SEC = 600.0;
+  DEF_COOLANT_MAX_C             = 65.0;
+  DEF_PUMP_THROTTLE_MIN         = 0.25;
+  DEF_PUMP_THROTTLE_MAX         = 1.00;
+  DEF_RADIATOR_FOLDED_MULT      = 0.25;
+
+  // ECLSS & Crew Fallbacks
+  DEF_PRESSURE_INIT_KPA         = 101.2;
+  DEF_PRESSURE_MIN_KPA          = 98.0;
+  DEF_PRESSURE_MAX_KPA          = 103.0;
+  DEF_PRESSURE_HYPOXIA_KPA      = 70.0;
+  DEF_PRESSURE_SUIT_KPA         = 60.0;
+  DEF_PRESSURE_FATAL_KPA        = 40.0;
+  DEF_DECOMP_FATAL_GRACE_SEC    = 600.0;
+  DEF_O2_PARTIAL_INIT_KPA       = 21.1;
+  DEF_CO2_INIT_PPM              = 680.0;
+  DEF_CO2_WARN_PPM              = 1000.0;
+  DEF_CO2_PENALTY_PPM           = 3000.0;
+  DEF_CO2_FATAL_PPM             = 5000.0;
+  DEF_CO2_FATAL_GRACE_SEC       = 900.0;
+  DEF_HAB_CO2_SCRUB_KG_DAY      = 7.8;
+
+  DEF_EVA_STAMINA_DRAIN_PCT_HR  = 18.0;
+  DEF_EVA_REPAIR_RATE_PCT_HR    = 6.5;
+  DEF_INT_STAMINA_DRAIN_PCT_HR  = 10.0;
+  DEF_INT_REPAIR_RATE_PCT_HR    = 8.0;
+  DEF_MAX_ESCALATION_MULT       = 2.25;
+  DEF_MAX_DROUGHT_BONUS_PCT     = 12.0;
+
+  // ===========================================================================
+  // Anti-Tamper Hard Clamping Limits (Enforced by uConfigLoader & uSaveLoadService)
+  // ===========================================================================
+  LIMIT_CONTRACT_MIN_DAYS       = 7;
+  LIMIT_CONTRACT_MAX_DAYS       = 365;
+  LIMIT_MIN_SAFETY_WIN_PCT      = 50.0;
+  LIMIT_MAX_SAFETY_WIN_PCT      = 100.0;
+  LIMIT_MIN_TARGET_EXPERIMENTS  = 1;
+  LIMIT_MAX_SCORE               = 1000;
+  LIMIT_MIN_ALT_KM              = 200.0;
+  LIMIT_MAX_ALT_KM              = 600.0;
+  LIMIT_MIN_DRY_MASS_TON        = 5.0;
+  LIMIT_MAX_DRY_MASS_TON        = 100.0;
+  LIMIT_MIN_CABIN_VOL_M3        = 10.0;
+  LIMIT_MAX_CABIN_VOL_M3        = 250.0;
+  LIMIT_MIN_DRAG_AREA_M2        = 5.0;
+  LIMIT_MIN_ELEC_TO_HEAT        = 0.80;
+  LIMIT_MAX_ELEC_TO_HEAT        = 1.25;
+  LIMIT_MIN_HEAT_CAP_100M3      = 0.04;
+  LIMIT_MAX_HEAT_CAP_100M3      = 0.50;
+  LIMIT_MAX_AVOID_ALT_BONUS_KM  = 2.0;
+  LIMIT_MAX_GRACE_PERIOD_DAYS   = 5;
+  LIMIT_GRID_COORD_ABS          = 32;
 
   // ===========================================================================
   // World Space, Camera & Schematic Rendering Geometry
@@ -185,4 +248,3 @@ const
 implementation
 
 end.
-

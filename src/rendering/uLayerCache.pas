@@ -19,10 +19,10 @@ type
   { TLayerCache
     Multi-tier offscreen DIB cache for the HELIOS-IV 60 FPS Win32 renderer.
     Separates rendering into dirty-tracked opaque layers:
-      1. Space Backdrop (gradient + deterministic starfield + Earth limb)
+      1. Space Backdrop (gradient + deterministic starfield base + Earth limb)
       2. CAD Grid Layer (Backdrop + world-aligned coordinate grid & axes)
       3. Static Topology Layer (Grid + inter-module structural corridors)
-      4. Active BackBuffer (seeded via single BitBlt for dynamic frame passes)
+      4. Active BackBuffer (seeded via single BitBlt + animated twinkling stars)
     Zero per-frame heap allocations and zero per-frame GDI object creation. }
   TLayerCache = class
   private
@@ -32,7 +32,9 @@ type
         NormY: Single;
         Brightness: Byte;
         SizePx: Byte;
-        Tint: Byte; // 0 = white, 1 = cool cyan, 2 = warm amber
+        Tint: Byte;         // 0 = white, 1 = cool cyan, 2 = warm amber
+        TwinkleSpeed: Single;
+        TwinklePhase: Single;
       end;
 
   private
@@ -50,6 +52,9 @@ type
     FPenGridAxis: HPEN;
     FPenConduitOuter: HPEN;
     FPenConduitInner: HPEN;
+    FPenStarWhite: HPEN;
+    FPenStarCyan: HPEN;
+    FPenStarAmber: HPEN;
 
     // Deterministic procedural starfield table
     FStars: array[0..255] of TStarRec;
@@ -76,6 +81,11 @@ type
     procedure RebuildBackdrop(AOrbitPhase: TOrbitPhase);
     procedure RebuildGridLayer(ACamera: TCamera2D; AShowGrid: Boolean);
     procedure RebuildStaticLayer(const ASnap: TSimSnapshot; ACamera: TCamera2D);
+    procedure RenderTwinklingStars(
+      ADC: HDC;
+      AOrbitPhase: TOrbitPhase;
+      AAnimTimeSec: Single
+    );
     function GetBackBufferDC: HDC; inline;
     function GetBackBufferCanvas: TCanvas; inline;
   public
@@ -90,13 +100,14 @@ type
     procedure InvalidateGrid; inline;
     procedure InvalidateTopology; inline;
 
-    // Updates only dirty layers and seeds BackBuffer with a single BitBlt.
-    // Call once at the beginning of each render frame before dynamic drawing.
+    // Updates only dirty layers, seeds BackBuffer with a single BitBlt,
+    // and overlays animated twinkling stars for the current frame time.
     function PrepareFrame(
       AWidth, AHeight: Integer;
       const ASnap: TSimSnapshot;
       ACamera: TCamera2D;
-      AShowGrid: Boolean
+      AShowGrid: Boolean;
+      AAnimTimeSec: Single = 0.0
     ): Boolean;
 
     // Presents the finished BackBuffer to the target window/control DC via BitBlt.
@@ -172,6 +183,9 @@ begin
   FPenGridAxis     := 0;
   FPenConduitOuter := 0;
   FPenConduitInner := 0;
+  FPenStarWhite    := 0;
+  FPenStarCyan     := 0;
+  FPenStarAmber    := 0;
 
   FBackdropDirty   := True;
   FGridDirty       := True;
@@ -226,6 +240,9 @@ begin
     else
       FStars[I].Tint := 0;       // Neutral white
     end;
+
+    FStars[I].TwinkleSpeed := 1.4 + (((R3 shr 16) and $FF) / 255.0) * 3.6; // 1.4..5.0 rad/s
+    FStars[I].TwinklePhase := (((R2 shr 16) and $FFFF) / 65535.0) * (2.0 * Pi);
   end;
 end;
 
@@ -236,6 +253,9 @@ begin
   FPenGridAxis     := CreatePen(PS_SOLID, 1, MakeColorRef(36, 86, 118));
   FPenConduitOuter := CreatePen(PS_SOLID, 10, MakeColorRef(24, 38, 56));
   FPenConduitInner := CreatePen(PS_SOLID, 4, MakeColorRef(56, 86, 118));
+  FPenStarWhite    := CreatePen(PS_SOLID, 1, MakeColorRef(210, 224, 240));
+  FPenStarCyan     := CreatePen(PS_SOLID, 1, MakeColorRef(145, 215, 255));
+  FPenStarAmber    := CreatePen(PS_SOLID, 1, MakeColorRef(255, 215, 155));
 end;
 
 procedure TLayerCache.DestroyGDIResources;
@@ -245,6 +265,9 @@ begin
   if FPenGridAxis <> 0     then begin DeleteObject(FPenGridAxis);     FPenGridAxis := 0;     end;
   if FPenConduitOuter <> 0 then begin DeleteObject(FPenConduitOuter); FPenConduitOuter := 0; end;
   if FPenConduitInner <> 0 then begin DeleteObject(FPenConduitInner); FPenConduitInner := 0; end;
+  if FPenStarWhite <> 0    then begin DeleteObject(FPenStarWhite);    FPenStarWhite := 0;    end;
+  if FPenStarCyan <> 0     then begin DeleteObject(FPenStarCyan);     FPenStarCyan := 0;     end;
+  if FPenStarAmber <> 0    then begin DeleteObject(FPenStarAmber);    FPenStarAmber := 0;    end;
 end;
 
 procedure TLayerCache.EnsureBitmapSize(var ABmp: TBitmap; AWidth, AHeight: Integer);
@@ -351,7 +374,6 @@ begin
       CurG := Round(TopG + (BotG - TopG) * T);
       CurB := Round(TopB + (BotB - TopB) * T);
 
-      // Fast path for upper 75% of screen (no atmospheric limb math needed)
       if T < 0.72 then
       begin
         P := RowPtr;
@@ -371,7 +393,6 @@ begin
         begin
           NormX := X * InvW;
           CenterDX := NormX - 0.5;
-          // Gentle parabolic Earth horizon arc along bottom viewport edge
           HorizonCurve := 0.90 + (CenterDX * CenterDX * 0.28);
           LimbDist := HorizonCurve - T;
 
@@ -392,7 +413,6 @@ begin
           end
           else
           begin
-            // Earth night/day body silhouette just beneath the bright limb
             Glow := Max(0.0, 0.55 + LimbDist * 5.0);
             P^.R := ClampByte(Round(CurR * 0.55 + AtmR * Glow * 0.45));
             P^.G := ClampByte(Round(CurG * 0.55 + AtmG * Glow * 0.50));
@@ -404,7 +424,7 @@ begin
       end;
     end;
 
-    // 2. Plot deterministic procedural starfield above the Earth horizon
+    // 2. Plot base starfield above the Earth horizon
     for I := 0 to STAR_COUNT - 1 do
     begin
       SX := Round(FStars[I].NormX * (FWidth - 2));
@@ -412,9 +432,9 @@ begin
       if (SX < 0) or (SY < 0) or (SX >= FWidth - 1) or (SY >= FHeight - 1) then
         Continue;
 
-      StarBrt := FStars[I].Brightness;
+      StarBrt := FStars[I].Brightness div 2;
       if AOrbitPhase = opSunlit then
-        StarBrt := (StarBrt * 3) shr 2; // Slightly dimmer stars during orbital day
+        StarBrt := (StarBrt * 3) shr 2;
 
       case FStars[I].Tint of
         1: begin StarR := (StarBrt * 4) div 5; StarG := (StarBrt * 9) div 10; StarB := StarBrt; end;
@@ -449,6 +469,67 @@ begin
   Inc(FBackdropRebuilds);
 end;
 
+procedure TLayerCache.RenderTwinklingStars(
+  ADC: HDC;
+  AOrbitPhase: TOrbitPhase;
+  AAnimTimeSec: Single
+);
+var
+  I, SX, SY: Integer;
+  Wave, PhaseScale: Single;
+  PenToUse, OldPen: HPEN;
+begin
+  if (ADC = 0) or (FWidth <= 2) or (FHeight <= 2) then
+    Exit;
+
+  if AOrbitPhase = opSunlit then
+    PhaseScale := 0.55
+  else
+    PhaseScale := 1.0;
+
+  OldPen := 0;
+  for I := 0 to STAR_COUNT - 1 do
+  begin
+    // Smooth sine wave modulation (0.0 .. 1.0)
+    Wave := (0.5 + 0.5 * Sin(AAnimTimeSec * FStars[I].TwinkleSpeed + FStars[I].TwinklePhase)) * PhaseScale;
+    if Wave < 0.35 then
+      Continue;
+
+    SX := Round(FStars[I].NormX * (FWidth - 2));
+    SY := Round(FStars[I].NormY * (FHeight * 0.88));
+    if (SX < 0) or (SY < 0) or (SX >= FWidth - 1) or (SY >= FHeight - 1) then
+      Continue;
+
+    case FStars[I].Tint of
+      1: PenToUse := FPenStarCyan;
+      2: PenToUse := FPenStarAmber;
+    else
+      PenToUse := FPenStarWhite;
+    end;
+
+    if OldPen = 0 then
+      OldPen := Windows.SelectObject(ADC, PenToUse)
+    else
+      Windows.SelectObject(ADC, PenToUse);
+
+    if (Wave >= 0.72) and (FStars[I].SizePx >= 2) then
+    begin
+      Windows.MoveToEx(ADC, SX - 1, SY, nil);
+      Windows.LineTo(ADC, SX + 2, SY);
+      Windows.MoveToEx(ADC, SX, SY - 1, nil);
+      Windows.LineTo(ADC, SX, SY + 2);
+    end
+    else
+    begin
+      Windows.MoveToEx(ADC, SX, SY, nil);
+      Windows.LineTo(ADC, SX + 1, SY);
+    end;
+  end;
+
+  if OldPen <> 0 then
+    Windows.SelectObject(ADC, OldPen);
+end;
+
 procedure TLayerCache.RebuildGridLayer(ACamera: TCamera2D; AShowGrid: Boolean);
 var
   DC: HDC;
@@ -474,7 +555,6 @@ begin
 
     DrawMinor := (ACamera.Zoom >= GRID_MINOR_ZOOM_MIN);
 
-    // 1. Minor CAD grid lines (tile boundaries)
     if DrawMinor then
     begin
       OldPen := Windows.SelectObject(DC, FPenGridMinor);
@@ -509,7 +589,6 @@ begin
       end;
     end;
 
-    // 2. Major CAD grid lines (every 4 tiles)
     OldPen := Windows.SelectObject(DC, FPenGridMajor);
     try
       for GX := StartGX to EndGX do
@@ -541,7 +620,6 @@ begin
       Windows.SelectObject(DC, OldPen);
     end;
 
-    // 3. Station coordinate origin reference axes (X = 0, Y = 0)
     ACamera.WorldToScreenXY(0.0, 0.0, OriginX, OriginY);
     OldPen := Windows.SelectObject(DC, FPenGridAxis);
     try
@@ -584,10 +662,8 @@ begin
   // Seed static layer from cached Grid layer
   Windows.BitBlt(DC, 0, 0, FWidth, FHeight, FGridBmp.Canvas.Handle, 0, 0, SRCCOPY);
 
-  // Draw static inter-module structural docking conduits between linked modules
   if (ACamera <> nil) and (ASnap.BulkheadCount > 0) then
   begin
-    // Pass 1: Outer metallic hull tunnel sleeve
     OldPen := Windows.SelectObject(DC, FPenConduitOuter);
     try
       for I := 0 to ASnap.BulkheadCount - 1 do
@@ -611,7 +687,6 @@ begin
         SX1 := Round(AX); SY1 := Round(AY);
         SX2 := Round(BX); SY2 := Round(BY);
 
-        // Frustum cull segments fully outside viewport
         if (Max(SX1, SX2) < -16) or (Min(SX1, SX2) > FWidth + 16) or
            (Max(SY1, SY2) < -16) or (Min(SY1, SY2) > FHeight + 16) then
           Continue;
@@ -623,7 +698,6 @@ begin
       Windows.SelectObject(DC, OldPen);
     end;
 
-    // Pass 2: Inner pressurized umbilical core line
     OldPen := Windows.SelectObject(DC, FPenConduitInner);
     try
       for I := 0 to ASnap.BulkheadCount - 1 do
@@ -668,7 +742,8 @@ function TLayerCache.PrepareFrame(
   AWidth, AHeight: Integer;
   const ASnap: TSimSnapshot;
   ACamera: TCamera2D;
-  AShowGrid: Boolean
+  AShowGrid: Boolean;
+  AAnimTimeSec: Single
 ): Boolean;
 begin
   if not EnsureSize(AWidth, AHeight) then
@@ -677,16 +752,13 @@ begin
   if ACamera <> nil then
     ACamera.SetViewportSize(FWidth, FHeight);
 
-  // Tier 1: Rebuild space backdrop only on resize or sunlit/eclipse transition
   if FBackdropDirty or (ASnap.OrbitPhase <> FLastOrbitPhase) then
     RebuildBackdrop(ASnap.OrbitPhase);
 
-  // Tier 2: Rebuild grid layer only on backdrop rebuild, camera move/zoom, or grid toggle
   if FGridDirty or (AShowGrid <> FLastShowGrid) or
      ((ACamera <> nil) and (ACamera.TransformVersion <> FLastCamVersion)) then
     RebuildGridLayer(ACamera, AShowGrid);
 
-  // Tier 3: Rebuild static conduits only on grid rebuild or station topology mutation
   if FStaticDirty or (ASnap.TopologyVersion <> FLastTopoVersion) then
     RebuildStaticLayer(ASnap, ACamera);
 
@@ -698,6 +770,9 @@ begin
     0, 0,
     SRCCOPY
   );
+
+  // Overlay animated star twinkle into BackBuffer (keeps Backdrop/Grid/Static cached)
+  RenderTwinklingStars(FBackBuffer.Canvas.Handle, ASnap.OrbitPhase, AAnimTimeSec);
 
   Result := True;
 end;

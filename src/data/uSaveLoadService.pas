@@ -7,6 +7,7 @@ interface
 uses
   Classes,
   SysUtils,
+  Math,
   DB,
   SQLDB,
   uConstants,
@@ -25,6 +26,7 @@ type
     AltitudeKm: Double;
     MissionScore: Integer;
     SafetyIndexPct: Double;
+    IsOfficial: Boolean;
     UpdatedAt: string;
   end;
 
@@ -34,6 +36,8 @@ type
   TSaveGameState = record
     SlotID: Integer;
     SlotName: string;
+    IntegrityState: TIntegrityState;
+    NextCargoCapacityKg: Double;
     Snapshot: TSimSnapshot;
     SafeTimeSec: Double;
     TotalTrackedSec: Double;
@@ -46,12 +50,13 @@ type
 
   { TSaveLoadService
     Transactional, prepared-statement SQLite persistence service for HELIOS-IV.
-    Ensures atomic multi-table saves, slot-isolated primary key remapping,
-    and zero string-concatenated SQL execution. }
+    Supports schema v2 composite primary keys (including Autosave Slot 0),
+    salted SHA-256 save integrity verification, and strict load-time clamping. }
   TSaveLoadService = class
   private
     FDB: TDatabaseManager;
     FLastError: string;
+    FInvariantFS: TFormatSettings;
 
     type
       TUidMapEntry = record
@@ -60,6 +65,7 @@ type
       end;
       TUidMapArray = array[0..MAX_STATION_MODULES - 1] of TUidMapEntry;
 
+    function SafeFloat(AVal, AMin, AMax, ADefault: Double): Double; inline;
     function MapModuleUID(
       const AMap: TUidMapArray;
       ACount: Integer;
@@ -67,8 +73,16 @@ type
       AFallbackUID: Integer
     ): Integer; inline;
 
+    function ComputeSaveIntegrityHash(const AState: TSaveGameState): string;
+    procedure SanitizeLoadedState(var AState: TSaveGameState);
+
     procedure ClearSlotData(ASlotID: Integer);
-    procedure SaveSlotHeader(ASlotID: Integer; const ASlotName: string; const AState: TSaveGameState);
+    procedure SaveSlotHeader(
+      ASlotID: Integer;
+      const ASlotName: string;
+      const AState: TSaveGameState;
+      const AIntegrityHash: string
+    );
     procedure SaveModules(ASlotID: Integer; const ASnap: TSimSnapshot; out AUidMap: TUidMapArray);
     procedure SaveBulkheads(ASlotID: Integer; const ASnap: TSimSnapshot; const AUidMap: TUidMapArray);
     procedure SaveCrew(ASlotID: Integer; const ASnap: TSimSnapshot; const AUidMap: TUidMapArray);
@@ -78,7 +92,12 @@ type
     procedure SaveTelemetryHistory(ASlotID: Integer; const ASnap: TSimSnapshot);
     procedure SaveEventLogs(ASlotID: Integer; const AState: TSaveGameState; const AUidMap: TUidMapArray);
 
-    function LoadSlotHeader(ASlotID: Integer; var AState: TSaveGameState): Boolean;
+    function LoadSlotHeader(
+      ASlotID: Integer;
+      var AState: TSaveGameState;
+      out AStoredHash: string;
+      out AStoredOfficial: Boolean
+    ): Boolean;
     procedure LoadModules(ASlotID: Integer; var ASnap: TSimSnapshot);
     procedure LoadBulkheads(ASlotID: Integer; var ASnap: TSimSnapshot);
     procedure LoadCrew(ASlotID: Integer; var ASnap: TSimSnapshot);
@@ -92,10 +111,10 @@ type
   public
     constructor Create(ADatabaseManager: TDatabaseManager);
 
-    // Persists full mission state atomically to the specified slot (>= 1).
+    // Persists full mission state atomically to the specified slot (0 = Autosave, 1..10 = Manual).
     function SaveGame(ASlotID: Integer; const ASlotName: string; const AState: TSaveGameState): Boolean;
 
-    // Loads full mission state from the specified slot into AState.
+    // Loads full mission state from the specified slot into AState with integrity check & clamping.
     function LoadGame(ASlotID: Integer; out AState: TSaveGameState): Boolean;
 
     // Deletes a save slot and all dependent rows cleanly.
@@ -115,14 +134,97 @@ procedure InitEmptySaveGameState(out AState: TSaveGameState);
 implementation
 
 const
-  // Per-slot primary key stride to guarantee global PK uniqueness across slots
-  SLOT_UID_STRIDE = 10000;
+  SHA256_K: array[0..63] of LongWord = (
+    $428A2F98, $71374491, $B5C0FBCF, $E9B5DBA5, $3956C25B, $59F111F1, $923F82A4, $AB1C5ED5,
+    $D807AA98, $12835B01, $243185BE, $550C7DC3, $72BE5D74, $80DEB1FE, $9BDC06A7, $C19BF174,
+    $E49B69C1, $EFBE4786, $0FC19DC6, $240CA1CC, $2DE92C6F, $4A7484AA, $5CB0A9DC, $76F988DA,
+    $983E5152, $A831C66D, $B00327C8, $BF597FC7, $C6E00BF3, $D5A79147, $06CA6351, $14292967,
+    $27B70A85, $2E1B2138, $4D2C6DFC, $53380D13, $650A7354, $766A0ABB, $81C2C92E, $92722C85,
+    $A2BFE8A1, $A81A664B, $C24B8B70, $C76C51A3, $D192E819, $D6990624, $F40E3585, $106AA070,
+    $19A4C116, $1E376C08, $2748774C, $34B0BCB5, $391C0CB3, $4ED8AA4A, $5B9CCA4F, $682E6FF3,
+    $748F82EE, $78A5636F, $84C87814, $8CC70208, $90BEFFFA, $A4506CEB, $BEF9A3F7, $C67178F2
+  );
+
+function Ror32(AX: LongWord; AN: Byte): LongWord; inline;
+begin
+  Result := (AX shr AN) or (AX shl (32 - AN));
+end;
+
+function ComputeSHA256Hex(const AData: RawByteString): string;
+var
+  H: array[0..7] of LongWord;
+  W: array[0..63] of LongWord;
+  Buf: TBytes;
+  OrigLen, PaddedLen, BitLen: QWord;
+  I, Offset: SizeInt;
+  A, B, C, D, E, F, G, HVal: LongWord;
+  S0, S1, Ch, Maj, T1, T2: LongWord;
+begin
+  H[0] := $6A09E667; H[1] := $BB67AE85; H[2] := $3C6EF372; H[3] := $A54FF53A;
+  H[4] := $510E527F; H[5] := $9B05688C; H[6] := $1F83D9AB; H[7] := $5BE0CD19;
+
+  OrigLen := QWord(Length(AData));
+  PaddedLen := ((OrigLen + 9 + 63) div 64) * 64;
+  SetLength(Buf, PaddedLen);
+  FillChar(Buf[0], PaddedLen, 0);
+  if OrigLen > 0 then
+    Move(AData[1], Buf[0], OrigLen);
+  Buf[OrigLen] := $80;
+
+  BitLen := OrigLen * 8;
+  for I := 0 to 7 do
+    Buf[PaddedLen - 1 - I] := Byte((BitLen shr (I * 8)) and $FF);
+
+  Offset := 0;
+  while Offset < SizeInt(PaddedLen) do
+  begin
+    for I := 0 to 15 do
+      W[I] := (LongWord(Buf[Offset + I * 4]) shl 24) or
+              (LongWord(Buf[Offset + I * 4 + 1]) shl 16) or
+              (LongWord(Buf[Offset + I * 4 + 2]) shl 8) or
+              LongWord(Buf[Offset + I * 4 + 3]);
+
+    for I := 16 to 63 do
+    begin
+      S0 := Ror32(W[I - 15], 7) xor Ror32(W[I - 15], 18) xor (W[I - 15] shr 3);
+      S1 := Ror32(W[I - 2], 17) xor Ror32(W[I - 2], 19) xor (W[I - 2] shr 10);
+      W[I] := W[I - 16] + S0 + W[I - 7] + S1;
+    end;
+
+    A := H[0]; B := H[1]; C := H[2]; D := H[3];
+    E := H[4]; F := H[5]; G := H[6]; HVal := H[7];
+
+    for I := 0 to 63 do
+    begin
+      S1 := Ror32(E, 6) xor Ror32(E, 11) xor Ror32(E, 25);
+      Ch := (E and F) xor ((not E) and G);
+      T1 := HVal + S1 + Ch + SHA256_K[I] + W[I];
+      S0 := Ror32(A, 2) xor Ror32(A, 13) xor Ror32(A, 22);
+      Maj := (A and B) xor (A and C) xor (B and C);
+      T2 := S0 + Maj;
+
+      HVal := G; G := F; F := E; E := D + T1;
+      D := C; C := B; B := A; A := T1 + T2;
+    end;
+
+    Inc(H[0], A); Inc(H[1], B); Inc(H[2], C); Inc(H[3], D);
+    Inc(H[4], E); Inc(H[5], F); Inc(H[6], G); Inc(H[7], HVal);
+    Inc(Offset, 64);
+  end;
+
+  Result := LowerCase(
+    IntToHex(H[0], 8) + IntToHex(H[1], 8) + IntToHex(H[2], 8) + IntToHex(H[3], 8) +
+    IntToHex(H[4], 8) + IntToHex(H[5], 8) + IntToHex(H[6], 8) + IntToHex(H[7], 8)
+  );
+end;
 
 procedure InitEmptySaveGameState(out AState: TSaveGameState);
 begin
   AState := Default(TSaveGameState);
   AState.SlotID := 1;
   AState.SlotName := 'New Mission';
+  AState.IntegrityState := isOfficial;
+  AState.NextCargoCapacityKg := 1200.0;
   InitEmptySnapshot(AState.Snapshot);
 end;
 
@@ -133,6 +235,17 @@ begin
   inherited Create;
   FDB := ADatabaseManager;
   FLastError := '';
+  FInvariantFS := DefaultFormatSettings;
+  FInvariantFS.DecimalSeparator := '.';
+  FInvariantFS.ThousandSeparator := ',';
+end;
+
+function TSaveLoadService.SafeFloat(AVal, AMin, AMax, ADefault: Double): Double;
+begin
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else
+    Result := EnsureRange(AVal, AMin, AMax);
 end;
 
 function TSaveLoadService.MapModuleUID(
@@ -152,6 +265,128 @@ begin
       Exit(AMap[I].NewUID);
 
   Result := AFallbackUID;
+end;
+
+function TSaveLoadService.ComputeSaveIntegrityHash(const AState: TSaveGameState): string;
+var
+  SB: TStringList;
+  I: Integer;
+  ET: TEventType;
+  Payload: RawByteString;
+begin
+  SB := TStringList.Create;
+  try
+    SB.LineBreak := '|';
+    SB.Add(INTEGRITY_SALT_TOKEN);
+    SB.Add(IntToStr(DB_SCHEMA_VERSION));
+    SB.Add(ScenarioTypeToCode(AState.Snapshot.ScenarioType));
+    SB.Add(IntToStr(Ord(AState.Snapshot.MissionState)));
+    SB.Add(IntToStr(AState.Snapshot.SimDay));
+    SB.Add(IntToStr(Round(AState.Snapshot.SimElapsedSec)));
+    SB.Add(IntToStr(Round(AState.Snapshot.AltitudeKm * 100.0)));
+    SB.Add(IntToStr(AState.Snapshot.MissionScore));
+    SB.Add(IntToStr(Round(AState.Snapshot.SafetyIndexPct * 100.0)));
+    SB.Add(IntToStr(Round(AState.NextCargoCapacityKg)));
+    SB.Add(IntToStr(Ord(AState.Snapshot.CargoDelayPending)));
+
+    // Modules
+    SB.Add('M:' + IntToStr(AState.Snapshot.ModuleCount));
+    for I := 0 to AState.Snapshot.ModuleCount - 1 do
+      with AState.Snapshot.Modules[I] do
+        SB.Add(Format('%d,%d,%d,%d,%d,%d,%d,%d,%d,%d', [
+          Ord(ModuleType), GridX, GridY,
+          Round(IntegrityPct * 10.0), Round(EfficiencyPct * 10.0),
+          Round(BatteryChargeKwh * 10.0),
+          Round(O2StoredKg * 10.0), Round(WaterStoredL * 10.0),
+          Round(HydrazineStoredKg * 10.0), Round(SparePartsStoredKg * 10.0)
+        ], FInvariantFS));
+
+    // Research
+    SB.Add('R:' + IntToStr(AState.Snapshot.ResearchCount));
+    for I := 0 to AState.Snapshot.ResearchCount - 1 do
+      with AState.Snapshot.Research[I] do
+        SB.Add(Format('%s,%d,%d,%d', [
+          string(ProjectCode), Round(ProgressPct * 10.0), Ord(IsActive), Ord(IsCompleted)
+        ], FInvariantFS));
+
+    // Active events & cooldowns (prevents deleting disasters from SQLite)
+    SB.Add('E:' + IntToStr(AState.Snapshot.ActiveEventCount));
+    for I := 0 to AState.Snapshot.ActiveEventCount - 1 do
+      if AState.Snapshot.ActiveEvents[I].IsActive then
+        with AState.Snapshot.ActiveEvents[I] do
+          SB.Add(Format('%d,%d,%d,%d', [
+            Ord(EventType), Severity, Round(LeadTimeRemSec), Round(DurationRemSec)
+          ], FInvariantFS));
+
+    for ET := Low(TEventType) to High(TEventType) do
+      SB.Add(IntToStr(Round(AState.EventCooldowns[ET])));
+
+    Payload := RawByteString(SB.Text);
+    Result := ComputeSHA256Hex(Payload);
+  finally
+    SB.Free;
+  end;
+end;
+
+procedure TSaveLoadService.SanitizeLoadedState(var AState: TSaveGameState);
+var
+  I: Integer;
+  ET: TEventType;
+begin
+  with AState.Snapshot do
+  begin
+    SimElapsedSec       := SafeFloat(SimElapsedSec, 0.0, 1e9, 0.0);
+    SimDay              := EnsureRange(SimDay, 1, 99999);
+    OrbitAngleDeg       := SafeFloat(OrbitAngleDeg, 0.0, 359.999, 0.0);
+    AltitudeKm          := SafeFloat(AltitudeKm, LIMIT_MIN_ALT_KM, LIMIT_MAX_ALT_KM, DEF_NOMINAL_ALT_KM);
+    VelocityKms         := SafeFloat(VelocityKms, 6.5, 8.5, DEF_NOMINAL_VEL_KMS);
+    MissionScore        := EnsureRange(MissionScore, 0, LIMIT_MAX_SCORE);
+    SafetyIndexPct      := SafeFloat(SafetyIndexPct, 0.0, 100.0, 100.0);
+    NextCargoArrivalSec := SafeFloat(NextCargoArrivalSec, 0.0, 1e9, 604800.0);
+
+    for I := 0 to ModuleCount - 1 do
+      with Modules[I] do
+      begin
+        GridX              := EnsureRange(GridX, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
+        GridY              := EnsureRange(GridY, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
+        IntegrityPct       := SafeFloat(IntegrityPct, 0.0, 100.0, 100.0);
+        EfficiencyPct      := SafeFloat(EfficiencyPct, 0.0, 100.0, 100.0);
+        TemperatureC       := SafeFloat(TemperatureC, -100.0, 150.0, DEF_CABIN_TEMP_INIT_C);
+        CoolantTempC       := SafeFloat(CoolantTempC, -50.0, 150.0, 24.0);
+        PressureKpa        := SafeFloat(PressureKpa, 0.0, 150.0, DEF_PRESSURE_INIT_KPA);
+        O2PartialKpa       := SafeFloat(O2PartialKpa, 0.0, 50.0, DEF_O2_PARTIAL_INIT_KPA);
+        CO2Ppm             := SafeFloat(CO2Ppm, 0.0, 20000.0, DEF_CO2_INIT_PPM);
+        BatteryMaxKwh      := SafeFloat(BatteryMaxKwh, 0.0, 60.0, 4.0);
+        BatteryChargeKwh   := SafeFloat(BatteryChargeKwh, 0.0, BatteryMaxKwh, BatteryMaxKwh);
+        SolarAngleDeg      := Single(SafeFloat(SolarAngleDeg, -90.0, 90.0, 0.0));
+        PumpThrottle       := SafeFloat(PumpThrottle, DEF_PUMP_THROTTLE_MIN, DEF_PUMP_THROTTLE_MAX, 1.0);
+        O2StoredKg         := SafeFloat(O2StoredKg, 0.0, 250.0, 0.0);
+        WaterStoredL       := SafeFloat(WaterStoredL, 0.0, 1000.0, 0.0);
+        HydrazineStoredKg  := SafeFloat(HydrazineStoredKg, 0.0, 2000.0, 0.0);
+        SparePartsStoredKg := SafeFloat(SparePartsStoredKg, 0.0, 800.0, 0.0);
+      end;
+
+    for I := 0 to BulkheadCount - 1 do
+      Bulkheads[I].SealIntegrityPct := SafeFloat(Bulkheads[I].SealIntegrityPct, 0.0, 100.0, 100.0);
+
+    for I := 0 to CrewCount - 1 do
+    begin
+      Crew[I].StaminaPct      := SafeFloat(Crew[I].StaminaPct, 0.0, 100.0, 100.0);
+      Crew[I].TaskProgressPct := SafeFloat(Crew[I].TaskProgressPct, 0.0, 100.0, 0.0);
+    end;
+
+    for I := 0 to ResearchCount - 1 do
+      Research[I].ProgressPct := SafeFloat(Research[I].ProgressPct, 0.0, 100.0, 0.0);
+  end;
+
+  AState.NextCargoCapacityKg    := SafeFloat(AState.NextCargoCapacityKg, 0.0, 1200.0, 1200.0);
+  AState.SafeTimeSec            := SafeFloat(AState.SafeTimeSec, 0.0, 1e9, 0.0);
+  AState.TotalTrackedSec        := SafeFloat(AState.TotalTrackedSec, 0.0, 1e9, 0.0);
+  AState.DroughtElapsedSec      := SafeFloat(AState.DroughtElapsedSec, 0.0, 1e9, 0.0);
+  AState.GlobalEventCooldownSec := SafeFloat(AState.GlobalEventCooldownSec, 0.0, 1e7, 0.0);
+
+  for ET := Low(TEventType) to High(TEventType) do
+    AState.EventCooldowns[ET] := SafeFloat(AState.EventCooldowns[ET], 0.0, 1e7, 0.0);
 end;
 
 procedure TSaveLoadService.ClearSlotData(ASlotID: Integer);
@@ -188,30 +423,41 @@ end;
 procedure TSaveLoadService.SaveSlotHeader(
   ASlotID: Integer;
   const ASlotName: string;
-  const AState: TSaveGameState
+  const AState: TSaveGameState;
+  const AIntegrityHash: string
 );
 var
   Q: TSQLQuery;
+  CleanName: string;
 begin
+  CleanName := Trim(ASlotName);
+  if CleanName = '' then
+    CleanName := 'Slot ' + IntToStr(ASlotID);
+
   Q := FDB.CreateQuery(
     'INSERT INTO save_slots (' +
-    '  slot_id, slot_name, orbit_scenario_id, sim_elapsed_sec, sim_day,' +
-    '  orbit_angle_deg, altitude_km, velocity_kms, mission_score,' +
-    '  safety_index_pct, safe_time_sec, total_tracked_sec, auto_shed_priority,' +
-    '  next_cargo_arrival_sec, cargo_delay_pending, drought_elapsed_sec,' +
-    '  global_event_cd_sec, updated_at' +
+    '  slot_id, slot_name, schema_version, orbit_scenario_id, mission_state,' +
+    '  is_endless_mode, sim_elapsed_sec, sim_day, orbit_angle_deg, altitude_km,' +
+    '  velocity_kms, mission_score, safety_index_pct, safe_time_sec, total_tracked_sec,' +
+    '  auto_shed_priority, next_cargo_arrival_sec, next_cargo_capacity_kg,' +
+    '  cargo_delay_pending, drought_elapsed_sec, global_event_cd_sec,' +
+    '  is_official, integrity_hash, updated_at' +
     ') VALUES (' +
-    '  :slot_id, :slot_name, :orbit_scenario_id, :sim_elapsed_sec, :sim_day,' +
-    '  :orbit_angle_deg, :altitude_km, :velocity_kms, :mission_score,' +
-    '  :safety_index_pct, :safe_time_sec, :total_tracked_sec, :auto_shed_priority,' +
-    '  :next_cargo_arrival_sec, :cargo_delay_pending, :drought_elapsed_sec,' +
-    '  :global_event_cd_sec, datetime(''now'')' +
+    '  :slot_id, :slot_name, :schema_version, :orbit_scenario_id, :mission_state,' +
+    '  :is_endless_mode, :sim_elapsed_sec, :sim_day, :orbit_angle_deg, :altitude_km,' +
+    '  :velocity_kms, :mission_score, :safety_index_pct, :safe_time_sec, :total_tracked_sec,' +
+    '  :auto_shed_priority, :next_cargo_arrival_sec, :next_cargo_capacity_kg,' +
+    '  :cargo_delay_pending, :drought_elapsed_sec, :global_event_cd_sec,' +
+    '  :is_official, :integrity_hash, datetime(''now'')' +
     ');'
   );
   try
     Q.ParamByName('slot_id').AsInteger               := ASlotID;
-    Q.ParamByName('slot_name').AsString              := ASlotName;
+    Q.ParamByName('slot_name').AsString              := CleanName;
+    Q.ParamByName('schema_version').AsInteger        := DB_SCHEMA_VERSION;
     Q.ParamByName('orbit_scenario_id').AsString      := ScenarioTypeToCode(AState.Snapshot.ScenarioType);
+    Q.ParamByName('mission_state').AsInteger         := Ord(AState.Snapshot.MissionState);
+    Q.ParamByName('is_endless_mode').AsInteger       := Ord(AState.Snapshot.MissionState = msEndless);
     Q.ParamByName('sim_elapsed_sec').AsFloat         := AState.Snapshot.SimElapsedSec;
     Q.ParamByName('sim_day').AsInteger               := AState.Snapshot.SimDay;
     Q.ParamByName('orbit_angle_deg').AsFloat         := AState.Snapshot.OrbitAngleDeg;
@@ -223,9 +469,12 @@ begin
     Q.ParamByName('total_tracked_sec').AsFloat       := AState.TotalTrackedSec;
     Q.ParamByName('auto_shed_priority').AsInteger    := Ord(AState.Snapshot.AutoShedPriority);
     Q.ParamByName('next_cargo_arrival_sec').AsFloat  := AState.Snapshot.NextCargoArrivalSec;
+    Q.ParamByName('next_cargo_capacity_kg').AsFloat  := AState.NextCargoCapacityKg;
     Q.ParamByName('cargo_delay_pending').AsInteger   := Ord(AState.Snapshot.CargoDelayPending);
     Q.ParamByName('drought_elapsed_sec').AsFloat     := AState.DroughtElapsedSec;
     Q.ParamByName('global_event_cd_sec').AsFloat     := AState.GlobalEventCooldownSec;
+    Q.ParamByName('is_official').AsInteger           := Ord(AState.IntegrityState = isOfficial);
+    Q.ParamByName('integrity_hash').AsString         := AIntegrityHash;
     Q.ExecSQL;
   finally
     Q.Free;
@@ -239,84 +488,97 @@ procedure TSaveLoadService.SaveModules(
 );
 var
   Q: TSQLQuery;
-  I, SlotBase, NewUID: Integer;
-  pUID, pSlot, pType, pGX, pGY, pRot, pInteg, pEff, pTemp, pPres: TParam;
-  pO2P, pCO2, pBatt, pPwr, pFold, pPump, pO2S, pWat, pHyd, pSpare, pLeak, pSev: TParam;
+  I, NewUID: Integer;
+  pSlot, pUID, pType, pGX, pGY, pRot, pInteg, pEff, pTemp, pCool, pPres: TParam;
+  pO2P, pCO2, pBattMax, pBatt, pPwr, pFold, pAutoTrk, pSolAng, pPump: TParam;
+  pO2S, pWat, pHyd, pSpare, pLeak, pLeakDet, pSev: TParam;
 begin
   FillChar(AUidMap, SizeOf(AUidMap), 0);
   if ASnap.ModuleCount <= 0 then
     Exit;
 
-  SlotBase := ASlotID * SLOT_UID_STRIDE;
   Q := FDB.CreateQuery(
     'INSERT INTO station_modules (' +
-    '  module_uid, slot_id, module_type_id, grid_x, grid_y, rotation_deg,' +
-    '  integrity_pct, efficiency_pct, temperature_c, pressure_kpa,' +
-    '  o2_partial_kpa, co2_ppm, battery_charge_kwh, power_enabled,' +
-    '  is_folded, pump_throttle, o2_stored_kg, water_stored_l,' +
-    '  hydrazine_stored_kg, spare_parts_stored_kg, has_leak, leak_severity' +
+    '  slot_id, module_uid, module_type_id, grid_x, grid_y, rotation_deg,' +
+    '  integrity_pct, efficiency_pct, temperature_c, coolant_temp_c, pressure_kpa,' +
+    '  o2_partial_kpa, co2_ppm, battery_max_kwh, battery_charge_kwh, power_enabled,' +
+    '  is_folded, solar_auto_track, solar_angle_deg, pump_throttle,' +
+    '  o2_stored_kg, water_stored_l, hydrazine_stored_kg, spare_parts_stored_kg,' +
+    '  has_leak, leak_detected, leak_severity' +
     ') VALUES (' +
-    '  :module_uid, :slot_id, :module_type_id, :grid_x, :grid_y, :rotation_deg,' +
-    '  :integrity_pct, :efficiency_pct, :temperature_c, :pressure_kpa,' +
-    '  :o2_partial_kpa, :co2_ppm, :battery_charge_kwh, :power_enabled,' +
-    '  :is_folded, :pump_throttle, :o2_stored_kg, :water_stored_l,' +
-    '  :hydrazine_stored_kg, :spare_parts_stored_kg, :has_leak, :leak_severity' +
+    '  :slot_id, :module_uid, :module_type_id, :grid_x, :grid_y, :rotation_deg,' +
+    '  :integrity_pct, :efficiency_pct, :temperature_c, :coolant_temp_c, :pressure_kpa,' +
+    '  :o2_partial_kpa, :co2_ppm, :battery_max_kwh, :battery_charge_kwh, :power_enabled,' +
+    '  :is_folded, :solar_auto_track, :solar_angle_deg, :pump_throttle,' +
+    '  :o2_stored_kg, :water_stored_l, :hydrazine_stored_kg, :spare_parts_stored_kg,' +
+    '  :has_leak, :leak_detected, :leak_severity' +
     ');'
   );
   try
     Q.Prepare;
-    pUID   := Q.ParamByName('module_uid');
-    pSlot  := Q.ParamByName('slot_id');
-    pType  := Q.ParamByName('module_type_id');
-    pGX    := Q.ParamByName('grid_x');
-    pGY    := Q.ParamByName('grid_y');
-    pRot   := Q.ParamByName('rotation_deg');
-    pInteg := Q.ParamByName('integrity_pct');
-    pEff   := Q.ParamByName('efficiency_pct');
-    pTemp  := Q.ParamByName('temperature_c');
-    pPres  := Q.ParamByName('pressure_kpa');
-    pO2P   := Q.ParamByName('o2_partial_kpa');
-    pCO2   := Q.ParamByName('co2_ppm');
-    pBatt  := Q.ParamByName('battery_charge_kwh');
-    pPwr   := Q.ParamByName('power_enabled');
-    pFold  := Q.ParamByName('is_folded');
-    pPump  := Q.ParamByName('pump_throttle');
-    pO2S   := Q.ParamByName('o2_stored_kg');
-    pWat   := Q.ParamByName('water_stored_l');
-    pHyd   := Q.ParamByName('hydrazine_stored_kg');
-    pSpare := Q.ParamByName('spare_parts_stored_kg');
-    pLeak  := Q.ParamByName('has_leak');
-    pSev   := Q.ParamByName('leak_severity');
+    pSlot    := Q.ParamByName('slot_id');
+    pUID     := Q.ParamByName('module_uid');
+    pType    := Q.ParamByName('module_type_id');
+    pGX      := Q.ParamByName('grid_x');
+    pGY      := Q.ParamByName('grid_y');
+    pRot     := Q.ParamByName('rotation_deg');
+    pInteg   := Q.ParamByName('integrity_pct');
+    pEff     := Q.ParamByName('efficiency_pct');
+    pTemp    := Q.ParamByName('temperature_c');
+    pCool    := Q.ParamByName('coolant_temp_c');
+    pPres    := Q.ParamByName('pressure_kpa');
+    pO2P     := Q.ParamByName('o2_partial_kpa');
+    pCO2     := Q.ParamByName('co2_ppm');
+    pBattMax := Q.ParamByName('battery_max_kwh');
+    pBatt    := Q.ParamByName('battery_charge_kwh');
+    pPwr     := Q.ParamByName('power_enabled');
+    pFold    := Q.ParamByName('is_folded');
+    pAutoTrk := Q.ParamByName('solar_auto_track');
+    pSolAng  := Q.ParamByName('solar_angle_deg');
+    pPump    := Q.ParamByName('pump_throttle');
+    pO2S     := Q.ParamByName('o2_stored_kg');
+    pWat     := Q.ParamByName('water_stored_l');
+    pHyd     := Q.ParamByName('hydrazine_stored_kg');
+    pSpare   := Q.ParamByName('spare_parts_stored_kg');
+    pLeak    := Q.ParamByName('has_leak');
+    pLeakDet := Q.ParamByName('leak_detected');
+    pSev     := Q.ParamByName('leak_severity');
 
     pSlot.AsInteger := ASlotID;
 
     for I := 0 to ASnap.ModuleCount - 1 do
     begin
-      NewUID := SlotBase + I + 1;
+      // Clean per-slot 1..N UIDs guaranteed unique by composite PK (slot_id, module_uid)
+      NewUID := I + 1;
       AUidMap[I].OldUID := ASnap.Modules[I].UID;
       AUidMap[I].NewUID := NewUID;
 
-      pUID.AsInteger   := NewUID;
-      pType.AsString   := ModuleTypeToCode(ASnap.Modules[I].ModuleType);
-      pGX.AsInteger    := ASnap.Modules[I].GridX;
-      pGY.AsInteger    := ASnap.Modules[I].GridY;
-      pRot.AsFloat     := ASnap.Modules[I].RotationDeg;
-      pInteg.AsFloat   := ASnap.Modules[I].IntegrityPct;
-      pEff.AsFloat     := ASnap.Modules[I].EfficiencyPct;
-      pTemp.AsFloat    := ASnap.Modules[I].TemperatureC;
-      pPres.AsFloat    := ASnap.Modules[I].PressureKpa;
-      pO2P.AsFloat     := ASnap.Modules[I].O2PartialKpa;
-      pCO2.AsFloat     := ASnap.Modules[I].CO2Ppm;
-      pBatt.AsFloat    := ASnap.Modules[I].BatteryChargeKwh;
-      pPwr.AsInteger   := Ord(ASnap.Modules[I].PowerEnabled);
-      pFold.AsInteger  := Ord(ASnap.Modules[I].IsFolded);
-      pPump.AsFloat    := ASnap.Modules[I].PumpThrottle;
-      pO2S.AsFloat     := ASnap.Modules[I].O2StoredKg;
-      pWat.AsFloat     := ASnap.Modules[I].WaterStoredL;
-      pHyd.AsFloat     := ASnap.Modules[I].HydrazineStoredKg;
-      pSpare.AsFloat   := ASnap.Modules[I].SparePartsStoredKg;
-      pLeak.AsInteger  := Ord(ASnap.Modules[I].HasLeak);
-      pSev.AsInteger   := Ord(ASnap.Modules[I].LeakSeverity);
+      pUID.AsInteger     := NewUID;
+      pType.AsString     := ModuleTypeToCode(ASnap.Modules[I].ModuleType);
+      pGX.AsInteger      := ASnap.Modules[I].GridX;
+      pGY.AsInteger      := ASnap.Modules[I].GridY;
+      pRot.AsFloat       := ASnap.Modules[I].RotationDeg;
+      pInteg.AsFloat     := ASnap.Modules[I].IntegrityPct;
+      pEff.AsFloat       := ASnap.Modules[I].EfficiencyPct;
+      pTemp.AsFloat      := ASnap.Modules[I].TemperatureC;
+      pCool.AsFloat      := ASnap.Modules[I].CoolantTempC;
+      pPres.AsFloat      := ASnap.Modules[I].PressureKpa;
+      pO2P.AsFloat       := ASnap.Modules[I].O2PartialKpa;
+      pCO2.AsFloat       := ASnap.Modules[I].CO2Ppm;
+      pBattMax.AsFloat   := Max(ASnap.Modules[I].BatteryMaxKwh, ASnap.Modules[I].BatteryChargeKwh);
+      pBatt.AsFloat      := ASnap.Modules[I].BatteryChargeKwh;
+      pPwr.AsInteger     := Ord(ASnap.Modules[I].PowerEnabled);
+      pFold.AsInteger    := Ord(ASnap.Modules[I].IsFolded);
+      pAutoTrk.AsInteger := Ord(ASnap.Modules[I].SolarAutoTrack);
+      pSolAng.AsFloat    := ASnap.Modules[I].SolarAngleDeg;
+      pPump.AsFloat      := EnsureRange(ASnap.Modules[I].PumpThrottle, DEF_PUMP_THROTTLE_MIN, DEF_PUMP_THROTTLE_MAX);
+      pO2S.AsFloat       := ASnap.Modules[I].O2StoredKg;
+      pWat.AsFloat       := ASnap.Modules[I].WaterStoredL;
+      pHyd.AsFloat       := ASnap.Modules[I].HydrazineStoredKg;
+      pSpare.AsFloat     := ASnap.Modules[I].SparePartsStoredKg;
+      pLeak.AsInteger    := Ord(ASnap.Modules[I].HasLeak);
+      pLeakDet.AsInteger := Ord(ASnap.Modules[I].LeakDetected);
+      pSev.AsInteger     := Ord(ASnap.Modules[I].LeakSeverity);
       Q.ExecSQL;
     end;
   finally
@@ -331,44 +593,45 @@ procedure TSaveLoadService.SaveBulkheads(
 );
 var
   Q: TSQLQuery;
-  I, SlotBase, ModA, ModB: Integer;
-  pID, pSlot, pModA, pModB, pOpen, pSeal: TParam;
+  I, NextID, ModA, ModB: Integer;
+  pSlot, pID, pModA, pModB, pOpen, pSeal: TParam;
 begin
   if (ASnap.BulkheadCount <= 0) or (ASnap.ModuleCount <= 0) then
     Exit;
 
-  SlotBase := ASlotID * SLOT_UID_STRIDE;
   Q := FDB.CreateQuery(
     'INSERT INTO module_bulkheads (' +
-    '  bulkhead_id, slot_id, module_a_uid, module_b_uid, is_open, seal_integrity_pct' +
+    '  slot_id, bulkhead_id, module_a_uid, module_b_uid, is_open, seal_integrity_pct' +
     ') VALUES (' +
-    '  :bulkhead_id, :slot_id, :module_a_uid, :module_b_uid, :is_open, :seal_integrity_pct' +
+    '  :slot_id, :bulkhead_id, :module_a_uid, :module_b_uid, :is_open, :seal_integrity_pct' +
     ');'
   );
   try
     Q.Prepare;
-    pID   := Q.ParamByName('bulkhead_id');
     pSlot := Q.ParamByName('slot_id');
+    pID   := Q.ParamByName('bulkhead_id');
     pModA := Q.ParamByName('module_a_uid');
     pModB := Q.ParamByName('module_b_uid');
     pOpen := Q.ParamByName('is_open');
     pSeal := Q.ParamByName('seal_integrity_pct');
 
     pSlot.AsInteger := ASlotID;
+    NextID := 1;
 
     for I := 0 to ASnap.BulkheadCount - 1 do
     begin
       ModA := MapModuleUID(AUidMap, ASnap.ModuleCount, ASnap.Bulkheads[I].ModuleAUID, 0);
       ModB := MapModuleUID(AUidMap, ASnap.ModuleCount, ASnap.Bulkheads[I].ModuleBUID, 0);
-      if (ModA = 0) or (ModB = 0) then
+      if (ModA = 0) or (ModB = 0) or (ModA = ModB) then
         Continue;
 
-      pID.AsInteger   := SlotBase + I + 1;
+      pID.AsInteger   := NextID;
       pModA.AsInteger := ModA;
       pModB.AsInteger := ModB;
       pOpen.AsInteger := Ord(ASnap.Bulkheads[I].IsOpen);
       pSeal.AsFloat   := ASnap.Bulkheads[I].SealIntegrityPct;
       Q.ExecSQL;
+      Inc(NextID);
     end;
   finally
     Q.Free;
@@ -382,30 +645,29 @@ procedure TSaveLoadService.SaveCrew(
 );
 var
   Q: TSQLQuery;
-  I, SlotBase, DefaultModUID: Integer;
-  pID, pSlot, pName, pSpec, pCur, pTgt, pStam, pTask, pProg, pEVA, pShelt: TParam;
+  I, DefaultModUID: Integer;
+  pSlot, pID, pName, pSpec, pCur, pTgt, pStam, pTask, pProg, pEVA, pShelt: TParam;
 begin
   if (ASnap.CrewCount <= 0) or (ASnap.ModuleCount <= 0) then
     Exit;
 
-  SlotBase := ASlotID * SLOT_UID_STRIDE;
   DefaultModUID := AUidMap[0].NewUID;
 
   Q := FDB.CreateQuery(
     'INSERT INTO crew_members (' +
-    '  crew_id, slot_id, crew_name, specialty, current_module_uid,' +
+    '  slot_id, crew_id, crew_name, specialty, current_module_uid,' +
     '  target_module_uid, stamina_pct, task_type, task_progress_pct,' +
     '  is_eva, is_sheltered' +
     ') VALUES (' +
-    '  :crew_id, :slot_id, :crew_name, :specialty, :current_module_uid,' +
+    '  :slot_id, :crew_id, :crew_name, :specialty, :current_module_uid,' +
     '  :target_module_uid, :stamina_pct, :task_type, :task_progress_pct,' +
     '  :is_eva, :is_sheltered' +
     ');'
   );
   try
     Q.Prepare;
-    pID    := Q.ParamByName('crew_id');
     pSlot  := Q.ParamByName('slot_id');
+    pID    := Q.ParamByName('crew_id');
     pName  := Q.ParamByName('crew_name');
     pSpec  := Q.ParamByName('specialty');
     pCur   := Q.ParamByName('current_module_uid');
@@ -420,7 +682,7 @@ begin
 
     for I := 0 to ASnap.CrewCount - 1 do
     begin
-      pID.AsInteger    := SlotBase + I + 1;
+      pID.AsInteger    := I + 1;
       pName.AsString   := string(ASnap.Crew[I].CrewName);
       pSpec.AsString   := string(ASnap.Crew[I].Specialty);
       pCur.AsInteger   := MapModuleUID(AUidMap, ASnap.ModuleCount, ASnap.Crew[I].CurrentModuleUID, DefaultModUID);
@@ -440,26 +702,25 @@ end;
 procedure TSaveLoadService.SaveResearch(ASlotID: Integer; const ASnap: TSimSnapshot);
 var
   Q: TSQLQuery;
-  I, SlotBase: Integer;
-  pID, pSlot, pCode, pTitle, pReqMod, pProg, pAct, pComp: TParam;
+  I: Integer;
+  pSlot, pID, pCode, pTitle, pReqMod, pProg, pAct, pComp: TParam;
 begin
   if ASnap.ResearchCount <= 0 then
     Exit;
 
-  SlotBase := ASlotID * SLOT_UID_STRIDE;
   Q := FDB.CreateQuery(
     'INSERT INTO research_projects (' +
-    '  project_id, slot_id, project_code, title, required_module_type,' +
+    '  slot_id, project_id, project_code, title, required_module_type,' +
     '  progress_pct, is_active, is_completed' +
     ') VALUES (' +
-    '  :project_id, :slot_id, :project_code, :title, :required_module_type,' +
+    '  :slot_id, :project_id, :project_code, :title, :required_module_type,' +
     '  :progress_pct, :is_active, :is_completed' +
     ');'
   );
   try
     Q.Prepare;
-    pID     := Q.ParamByName('project_id');
     pSlot   := Q.ParamByName('slot_id');
+    pID     := Q.ParamByName('project_id');
     pCode   := Q.ParamByName('project_code');
     pTitle  := Q.ParamByName('title');
     pReqMod := Q.ParamByName('required_module_type');
@@ -471,7 +732,7 @@ begin
 
     for I := 0 to ASnap.ResearchCount - 1 do
     begin
-      pID.AsInteger    := SlotBase + I + 1;
+      pID.AsInteger    := I + 1;
       pCode.AsString   := string(ASnap.Research[I].ProjectCode);
       pTitle.AsString  := string(ASnap.Research[I].Title);
       pReqMod.AsString := ModuleTypeToCode(ASnap.Research[I].RequiredModuleType);
@@ -492,26 +753,25 @@ procedure TSaveLoadService.SaveActiveEvents(
 );
 var
   Q: TSQLQuery;
-  I, SlotBase: Integer;
-  pUID, pSlot, pType, pSev, pTgt, pLead, pDur, pRisk: TParam;
+  I, NextUID: Integer;
+  pSlot, pUID, pType, pSev, pTgt, pLead, pDur, pRisk: TParam;
 begin
   if ASnap.ActiveEventCount <= 0 then
     Exit;
 
-  SlotBase := ASlotID * SLOT_UID_STRIDE;
   Q := FDB.CreateQuery(
     'INSERT INTO active_events (' +
-    '  event_uid, slot_id, event_type_id, severity, target_module_uid,' +
+    '  slot_id, event_uid, event_type_id, severity, target_module_uid,' +
     '  lead_time_rem_sec, duration_rem_sec, collision_risk_pct' +
     ') VALUES (' +
-    '  :event_uid, :slot_id, :event_type_id, :severity, :target_module_uid,' +
+    '  :slot_id, :event_uid, :event_type_id, :severity, :target_module_uid,' +
     '  :lead_time_rem_sec, :duration_rem_sec, :collision_risk_pct' +
     ');'
   );
   try
     Q.Prepare;
-    pUID  := Q.ParamByName('event_uid');
     pSlot := Q.ParamByName('slot_id');
+    pUID  := Q.ParamByName('event_uid');
     pType := Q.ParamByName('event_type_id');
     pSev  := Q.ParamByName('severity');
     pTgt  := Q.ParamByName('target_module_uid');
@@ -520,13 +780,14 @@ begin
     pRisk := Q.ParamByName('collision_risk_pct');
 
     pSlot.AsInteger := ASlotID;
+    NextUID := 1;
 
     for I := 0 to ASnap.ActiveEventCount - 1 do
     begin
       if not ASnap.ActiveEvents[I].IsActive then
         Continue;
 
-      pUID.AsInteger := SlotBase + I + 1;
+      pUID.AsInteger := NextUID;
       pType.AsString := EventTypeToCode(ASnap.ActiveEvents[I].EventType);
       pSev.AsInteger := ASnap.ActiveEvents[I].Severity;
       pTgt.AsInteger := MapModuleUID(AUidMap, ASnap.ModuleCount, ASnap.ActiveEvents[I].TargetModuleUID, 0);
@@ -534,6 +795,7 @@ begin
       pDur.AsFloat   := ASnap.ActiveEvents[I].DurationRemSec;
       pRisk.AsFloat  := ASnap.ActiveEvents[I].CollisionRiskPct;
       Q.ExecSQL;
+      Inc(NextUID);
     end;
   finally
     Q.Free;
@@ -561,7 +823,7 @@ begin
     for ET := Low(TEventType) to High(TEventType) do
     begin
       pType.AsString := EventTypeToCode(ET);
-      pCD.AsFloat    := AState.EventCooldowns[ET];
+      pCD.AsFloat    := Max(0.0, AState.EventCooldowns[ET]);
       Q.ExecSQL;
     end;
   finally
@@ -572,24 +834,25 @@ end;
 procedure TSaveLoadService.SaveTelemetryHistory(ASlotID: Integer; const ASnap: TSimSnapshot);
 var
   Q: TSQLQuery;
-  I: Integer;
+  I, NextID: Integer;
   Sample: TTelemetrySampleRec;
-  pSlot, pElapsed, pGen, pLoad, pTemp, pO2: TParam;
+  pSlot, pID, pElapsed, pGen, pLoad, pTemp, pO2: TParam;
 begin
   if ASnap.TelemetryCount <= 0 then
     Exit;
 
-  // Omit sample_id so SQLite assigns unique ROWID values automatically
+  // Explicit sample_id required by WITHOUT ROWID composite primary key
   Q := FDB.CreateQuery(
     'INSERT INTO telemetry_history (' +
-    '  slot_id, sim_elapsed_sec, power_gen_kw, power_load_kw, max_temp_c, avg_o2_pct' +
+    '  slot_id, sample_id, sim_elapsed_sec, power_gen_kw, power_load_kw, max_temp_c, avg_o2_pct' +
     ') VALUES (' +
-    '  :slot_id, :sim_elapsed_sec, :power_gen_kw, :power_load_kw, :max_temp_c, :avg_o2_pct' +
+    '  :slot_id, :sample_id, :sim_elapsed_sec, :power_gen_kw, :power_load_kw, :max_temp_c, :avg_o2_pct' +
     ');'
   );
   try
     Q.Prepare;
     pSlot    := Q.ParamByName('slot_id');
+    pID      := Q.ParamByName('sample_id');
     pElapsed := Q.ParamByName('sim_elapsed_sec');
     pGen     := Q.ParamByName('power_gen_kw');
     pLoad    := Q.ParamByName('power_load_kw');
@@ -597,17 +860,20 @@ begin
     pO2      := Q.ParamByName('avg_o2_pct');
 
     pSlot.AsInteger := ASlotID;
+    NextID := 1;
 
     for I := 0 to ASnap.TelemetryCount - 1 do
     begin
       if GetTelemetrySampleOrdered(ASnap, I, Sample) then
       begin
-        pElapsed.AsFloat := Sample.SimElapsedSec;
-        pGen.AsFloat     := Sample.PowerGenKw;
-        pLoad.AsFloat    := Sample.PowerLoadKw;
-        pTemp.AsFloat    := Sample.MaxTempC;
-        pO2.AsFloat      := Sample.AvgO2Pct;
+        pID.AsInteger    := NextID;
+        pElapsed.AsFloat := Max(0.0, Sample.SimElapsedSec);
+        pGen.AsFloat     := Max(0.0, Sample.PowerGenKw);
+        pLoad.AsFloat    := Max(0.0, Sample.PowerLoadKw);
+        pTemp.AsFloat    := EnsureRange(Sample.MaxTempC, -100.0, 150.0);
+        pO2.AsFloat      := EnsureRange(Sample.AvgO2Pct, 0.0, 50.0);
         Q.ExecSQL;
+        Inc(NextID);
       end;
     end;
   finally
@@ -623,24 +889,24 @@ procedure TSaveLoadService.SaveEventLogs(
 var
   Q: TSQLQuery;
   I, MaxCount: Integer;
-  pSlot, pTime, pSev, pMsg, pTgt: TParam;
+  pSlot, pID, pTime, pSev, pMsg, pTgt: TParam;
 begin
-  MaxCount := AState.LogCount;
-  if MaxCount > MAX_LOG_ENTRIES then
-    MaxCount := MAX_LOG_ENTRIES;
+  MaxCount := Min(AState.LogCount, MAX_LOG_ENTRIES);
   if MaxCount <= 0 then
     Exit;
 
+  // Explicit log_id required by WITHOUT ROWID composite primary key
   Q := FDB.CreateQuery(
     'INSERT INTO event_logs (' +
-    '  slot_id, sim_time_label, severity, message, target_module_uid' +
+    '  slot_id, log_id, sim_time_label, severity, message, target_module_uid' +
     ') VALUES (' +
-    '  :slot_id, :sim_time_label, :severity, :message, :target_module_uid' +
+    '  :slot_id, :log_id, :sim_time_label, :severity, :message, :target_module_uid' +
     ');'
   );
   try
     Q.Prepare;
     pSlot := Q.ParamByName('slot_id');
+    pID   := Q.ParamByName('log_id');
     pTime := Q.ParamByName('sim_time_label');
     pSev  := Q.ParamByName('severity');
     pMsg  := Q.ParamByName('message');
@@ -650,6 +916,7 @@ begin
 
     for I := 0 to MaxCount - 1 do
     begin
+      pID.AsInteger  := I + 1;
       pTime.AsString := string(AState.Logs[I].SimTimeLabel);
       pSev.AsInteger := Ord(AState.Logs[I].Severity);
       pMsg.AsString  := string(AState.Logs[I].MessageText);
@@ -661,18 +928,28 @@ begin
   end;
 end;
 
-function TSaveLoadService.LoadSlotHeader(ASlotID: Integer; var AState: TSaveGameState): Boolean;
+function TSaveLoadService.LoadSlotHeader(
+  ASlotID: Integer;
+  var AState: TSaveGameState;
+  out AStoredHash: string;
+  out AStoredOfficial: Boolean
+): Boolean;
 var
   Q: TSQLQuery;
-  ShedOrd: Integer;
+  ShedOrd, StateOrd: Integer;
+  Scen: TOrbitScenarioType;
 begin
   Result := False;
+  AStoredHash := '';
+  AStoredOfficial := False;
+
   Q := FDB.CreateQuery(
-    'SELECT slot_name, orbit_scenario_id, sim_elapsed_sec, sim_day,' +
-    '       orbit_angle_deg, altitude_km, velocity_kms, mission_score,' +
-    '       safety_index_pct, safe_time_sec, total_tracked_sec, auto_shed_priority,' +
-    '       next_cargo_arrival_sec, cargo_delay_pending, drought_elapsed_sec,' +
-    '       global_event_cd_sec ' +
+    'SELECT slot_name, orbit_scenario_id, mission_state, is_endless_mode,' +
+    '       sim_elapsed_sec, sim_day, orbit_angle_deg, altitude_km, velocity_kms,' +
+    '       mission_score, safety_index_pct, safe_time_sec, total_tracked_sec,' +
+    '       auto_shed_priority, next_cargo_arrival_sec, next_cargo_capacity_kg,' +
+    '       cargo_delay_pending, drought_elapsed_sec, global_event_cd_sec,' +
+    '       is_official, integrity_hash ' +
     'FROM save_slots WHERE slot_id = :slot_id LIMIT 1;'
   );
   try
@@ -684,22 +961,40 @@ begin
       Exit(False);
     end;
 
-    AState.SlotID                         := ASlotID;
-    AState.SlotName                       := Q.FieldByName('slot_name').AsString;
-    AState.Snapshot.ScenarioType          := CodeToScenarioType(Q.FieldByName('orbit_scenario_id').AsString);
-    AState.Snapshot.SimElapsedSec         := Q.FieldByName('sim_elapsed_sec').AsFloat;
-    AState.Snapshot.SimDay                := Q.FieldByName('sim_day').AsInteger;
-    AState.Snapshot.OrbitAngleDeg         := Q.FieldByName('orbit_angle_deg').AsFloat;
-    AState.Snapshot.AltitudeKm            := Q.FieldByName('altitude_km').AsFloat;
-    AState.Snapshot.VelocityKms           := Q.FieldByName('velocity_kms').AsFloat;
-    AState.Snapshot.MissionScore          := Q.FieldByName('mission_score').AsInteger;
-    AState.Snapshot.SafetyIndexPct        := Q.FieldByName('safety_index_pct').AsFloat;
-    AState.SafeTimeSec                    := Q.FieldByName('safe_time_sec').AsFloat;
-    AState.TotalTrackedSec                := Q.FieldByName('total_tracked_sec').AsFloat;
-    AState.Snapshot.NextCargoArrivalSec   := Q.FieldByName('next_cargo_arrival_sec').AsFloat;
-    AState.Snapshot.CargoDelayPending     := (Q.FieldByName('cargo_delay_pending').AsInteger <> 0);
-    AState.DroughtElapsedSec              := Q.FieldByName('drought_elapsed_sec').AsFloat;
-    AState.GlobalEventCooldownSec         := Q.FieldByName('global_event_cd_sec').AsFloat;
+    AState.SlotID   := ASlotID;
+    AState.SlotName := Q.FieldByName('slot_name').AsString;
+
+    if TryCodeToScenarioType(Q.FieldByName('orbit_scenario_id').AsString, Scen) then
+      AState.Snapshot.ScenarioType := Scen
+    else
+      AState.Snapshot.ScenarioType := osNominal;
+
+    StateOrd := Q.FieldByName('mission_state').AsInteger;
+    if (StateOrd >= Ord(Low(TMissionState))) and (StateOrd <= Ord(High(TMissionState))) then
+      AState.Snapshot.MissionState := TMissionState(StateOrd)
+    else
+      AState.Snapshot.MissionState := msRunning;
+
+    if (Q.FieldByName('is_endless_mode').AsInteger <> 0) and (AState.Snapshot.MissionState = msVictory) then
+      AState.Snapshot.MissionState := msEndless;
+
+    AState.Snapshot.SimElapsedSec       := Q.FieldByName('sim_elapsed_sec').AsFloat;
+    AState.Snapshot.SimDay              := Q.FieldByName('sim_day').AsInteger;
+    AState.Snapshot.OrbitAngleDeg       := Q.FieldByName('orbit_angle_deg').AsFloat;
+    AState.Snapshot.AltitudeKm          := Q.FieldByName('altitude_km').AsFloat;
+    AState.Snapshot.VelocityKms         := Q.FieldByName('velocity_kms').AsFloat;
+    AState.Snapshot.MissionScore        := Q.FieldByName('mission_score').AsInteger;
+    AState.Snapshot.SafetyIndexPct      := Q.FieldByName('safety_index_pct').AsFloat;
+    AState.SafeTimeSec                  := Q.FieldByName('safe_time_sec').AsFloat;
+    AState.TotalTrackedSec              := Q.FieldByName('total_tracked_sec').AsFloat;
+    AState.Snapshot.NextCargoArrivalSec := Q.FieldByName('next_cargo_arrival_sec').AsFloat;
+    AState.NextCargoCapacityKg          := Q.FieldByName('next_cargo_capacity_kg').AsFloat;
+    AState.Snapshot.CargoDelayPending   := (Q.FieldByName('cargo_delay_pending').AsInteger <> 0);
+    AState.DroughtElapsedSec            := Q.FieldByName('drought_elapsed_sec').AsFloat;
+    AState.GlobalEventCooldownSec       := Q.FieldByName('global_event_cd_sec').AsFloat;
+
+    AStoredOfficial := (Q.FieldByName('is_official').AsInteger <> 0);
+    AStoredHash     := LowerCase(Trim(Q.FieldByName('integrity_hash').AsString));
 
     ShedOrd := Q.FieldByName('auto_shed_priority').AsInteger;
     if (ShedOrd >= Ord(Low(TAutoShedPriority))) and (ShedOrd <= Ord(High(TAutoShedPriority))) then
@@ -718,65 +1013,80 @@ procedure TSaveLoadService.LoadModules(ASlotID: Integer; var ASnap: TSimSnapshot
 var
   Q: TSQLQuery;
   Idx, LeakOrd: Integer;
-  fUID, fType, fGX, fGY, fRot, fInteg, fEff, fTemp, fPres, fO2P, fCO2: TField;
-  fBatt, fPwr, fFold, fPump, fO2S, fWat, fHyd, fSpare, fLeak, fSev: TField;
+  MT: TModuleType;
+  fUID, fType, fGX, fGY, fRot, fInteg, fEff, fTemp, fCool, fPres, fO2P, fCO2: TField;
+  fBattMax, fBatt, fPwr, fFold, fAutoTrk, fSolAng, fPump: TField;
+  fO2S, fWat, fHyd, fSpare, fLeak, fLeakDet, fSev: TField;
 begin
   ASnap.ModuleCount := 0;
   Q := FDB.CreateQuery(
     'SELECT module_uid, module_type_id, grid_x, grid_y, rotation_deg,' +
-    '       integrity_pct, efficiency_pct, temperature_c, pressure_kpa,' +
-    '       o2_partial_kpa, co2_ppm, battery_charge_kwh, power_enabled,' +
-    '       is_folded, pump_throttle, o2_stored_kg, water_stored_l,' +
-    '       hydrazine_stored_kg, spare_parts_stored_kg, has_leak, leak_severity ' +
+    '       integrity_pct, efficiency_pct, temperature_c, coolant_temp_c, pressure_kpa,' +
+    '       o2_partial_kpa, co2_ppm, battery_max_kwh, battery_charge_kwh, power_enabled,' +
+    '       is_folded, solar_auto_track, solar_angle_deg, pump_throttle,' +
+    '       o2_stored_kg, water_stored_l, hydrazine_stored_kg, spare_parts_stored_kg,' +
+    '       has_leak, leak_detected, leak_severity ' +
     'FROM station_modules WHERE slot_id = :slot_id ORDER BY module_uid ASC;'
   );
   try
     Q.ParamByName('slot_id').AsInteger := ASlotID;
     Q.Open;
 
-    fUID   := Q.FieldByName('module_uid');
-    fType  := Q.FieldByName('module_type_id');
-    fGX    := Q.FieldByName('grid_x');
-    fGY    := Q.FieldByName('grid_y');
-    fRot   := Q.FieldByName('rotation_deg');
-    fInteg := Q.FieldByName('integrity_pct');
-    fEff   := Q.FieldByName('efficiency_pct');
-    fTemp  := Q.FieldByName('temperature_c');
-    fPres  := Q.FieldByName('pressure_kpa');
-    fO2P   := Q.FieldByName('o2_partial_kpa');
-    fCO2   := Q.FieldByName('co2_ppm');
-    fBatt  := Q.FieldByName('battery_charge_kwh');
-    fPwr   := Q.FieldByName('power_enabled');
-    fFold  := Q.FieldByName('is_folded');
-    fPump  := Q.FieldByName('pump_throttle');
-    fO2S   := Q.FieldByName('o2_stored_kg');
-    fWat   := Q.FieldByName('water_stored_l');
-    fHyd   := Q.FieldByName('hydrazine_stored_kg');
-    fSpare := Q.FieldByName('spare_parts_stored_kg');
-    fLeak  := Q.FieldByName('has_leak');
-    fSev   := Q.FieldByName('leak_severity');
+    fUID     := Q.FieldByName('module_uid');
+    fType    := Q.FieldByName('module_type_id');
+    fGX      := Q.FieldByName('grid_x');
+    fGY      := Q.FieldByName('grid_y');
+    fRot     := Q.FieldByName('rotation_deg');
+    fInteg   := Q.FieldByName('integrity_pct');
+    fEff     := Q.FieldByName('efficiency_pct');
+    fTemp    := Q.FieldByName('temperature_c');
+    fCool    := Q.FieldByName('coolant_temp_c');
+    fPres    := Q.FieldByName('pressure_kpa');
+    fO2P     := Q.FieldByName('o2_partial_kpa');
+    fCO2     := Q.FieldByName('co2_ppm');
+    fBattMax := Q.FieldByName('battery_max_kwh');
+    fBatt    := Q.FieldByName('battery_charge_kwh');
+    fPwr     := Q.FieldByName('power_enabled');
+    fFold    := Q.FieldByName('is_folded');
+    fAutoTrk := Q.FieldByName('solar_auto_track');
+    fSolAng  := Q.FieldByName('solar_angle_deg');
+    fPump    := Q.FieldByName('pump_throttle');
+    fO2S     := Q.FieldByName('o2_stored_kg');
+    fWat     := Q.FieldByName('water_stored_l');
+    fHyd     := Q.FieldByName('hydrazine_stored_kg');
+    fSpare   := Q.FieldByName('spare_parts_stored_kg');
+    fLeak    := Q.FieldByName('has_leak');
+    fLeakDet := Q.FieldByName('leak_detected');
+    fSev     := Q.FieldByName('leak_severity');
 
     while (not Q.EOF) and (ASnap.ModuleCount < MAX_STATION_MODULES) do
     begin
+      if not TryCodeToModuleType(fType.AsString, MT) then
+      begin
+        Q.Next;
+        Continue;
+      end;
+
       Idx := ASnap.ModuleCount;
       FillChar(ASnap.Modules[Idx], SizeOf(TModuleStateRec), 0);
       with ASnap.Modules[Idx] do
       begin
         UID                := fUID.AsInteger;
-        ModuleType         := CodeToModuleType(fType.AsString);
+        ModuleType         := MT;
         GridX              := fGX.AsInteger;
         GridY              := fGY.AsInteger;
         RotationDeg        := Single(fRot.AsFloat);
-        SolarAutoTrack     := True;
+        SolarAutoTrack     := (fAutoTrk.AsInteger <> 0);
+        SolarAngleDeg      := Single(fSolAng.AsFloat);
         IntegrityPct       := fInteg.AsFloat;
         EfficiencyPct      := fEff.AsFloat;
         TemperatureC       := fTemp.AsFloat;
-        CoolantTempC       := TemperatureC;
+        CoolantTempC       := fCool.AsFloat;
         PressureKpa        := fPres.AsFloat;
         O2PartialKpa       := fO2P.AsFloat;
         CO2Ppm             := fCO2.AsFloat;
+        BatteryMaxKwh      := fBattMax.AsFloat;
         BatteryChargeKwh   := fBatt.AsFloat;
-        BatteryMaxKwh      := BatteryChargeKwh; // Hydrated by TWorldManager from catalog
         PowerEnabled       := (fPwr.AsInteger <> 0);
         IsFolded           := (fFold.AsInteger <> 0);
         PumpThrottle       := fPump.AsFloat;
@@ -785,7 +1095,7 @@ begin
         HydrazineStoredKg  := fHyd.AsFloat;
         SparePartsStoredKg := fSpare.AsFloat;
         HasLeak            := (fLeak.AsInteger <> 0);
-        LeakDetected       := HasLeak;
+        LeakDetected       := (fLeakDet.AsInteger <> 0);
 
         LeakOrd := fSev.AsInteger;
         if (LeakOrd >= Ord(Low(TLeakSeverity))) and (LeakOrd <= Ord(High(TLeakSeverity))) then
@@ -906,6 +1216,7 @@ procedure TSaveLoadService.LoadResearch(ASlotID: Integer; var ASnap: TSimSnapsho
 var
   Q: TSQLQuery;
   Idx: Integer;
+  ReqMod: TModuleType;
   fID, fCode, fTitle, fReqMod, fProg, fAct, fComp: TField;
 begin
   ASnap.ResearchCount := 0;
@@ -928,13 +1239,16 @@ begin
 
     while (not Q.EOF) and (ASnap.ResearchCount < MAX_RESEARCH_PROJECTS) do
     begin
+      if not TryCodeToModuleType(fReqMod.AsString, ReqMod) then
+        ReqMod := mtSciLab;
+
       Idx := ASnap.ResearchCount;
       with ASnap.Research[Idx] do
       begin
         ProjectID          := fID.AsInteger;
         ProjectCode        := ShortString(Copy(fCode.AsString, 1, 12));
         Title              := ShortString(Copy(fTitle.AsString, 1, 64));
-        RequiredModuleType := CodeToModuleType(fReqMod.AsString);
+        RequiredModuleType := ReqMod;
         ProgressPct        := fProg.AsFloat;
         IsActive           := (fAct.AsInteger <> 0);
         IsCompleted        := (fComp.AsInteger <> 0);
@@ -952,6 +1266,7 @@ procedure TSaveLoadService.LoadActiveEvents(ASlotID: Integer; var ASnap: TSimSna
 var
   Q: TSQLQuery;
   Idx: Integer;
+  ET: TEventType;
   fUID, fType, fSev, fTgt, fLead, fDur, fRisk: TField;
 begin
   ASnap.ActiveEventCount := 0;
@@ -974,11 +1289,17 @@ begin
 
     while (not Q.EOF) and (ASnap.ActiveEventCount < MAX_ACTIVE_EVENTS) do
     begin
+      if not TryCodeToEventType(fType.AsString, ET) then
+      begin
+        Q.Next;
+        Continue;
+      end;
+
       Idx := ASnap.ActiveEventCount;
       with ASnap.ActiveEvents[Idx] do
       begin
         EventUID         := fUID.AsInteger;
-        EventType        := CodeToEventType(fType.AsString);
+        EventType        := ET;
         Severity         := fSev.AsInteger;
         TargetModuleUID  := fTgt.AsInteger;
         LeadTimeRemSec   := fLead.AsFloat;
@@ -1017,8 +1338,8 @@ begin
 
     while not Q.EOF do
     begin
-      ET := CodeToEventType(fType.AsString);
-      AState.EventCooldowns[ET] := fCD.AsFloat;
+      if TryCodeToEventType(fType.AsString, ET) then
+        AState.EventCooldowns[ET] := fCD.AsFloat;
       Q.Next;
     end;
     Q.Close;
@@ -1036,7 +1357,6 @@ begin
   ASnap.TelemetryCount := 0;
   ASnap.TelemetryWriteIdx := 0;
 
-  // Fetch only the latest MAX_TELEMETRY_SAMPLES rows in ascending chronological order
   Q := FDB.CreateQuery(
     'SELECT sim_elapsed_sec, power_gen_kw, power_load_kw, max_temp_c, avg_o2_pct ' +
     'FROM (' +
@@ -1058,11 +1378,11 @@ begin
 
     while not Q.EOF do
     begin
-      Sample.SimElapsedSec := fElapsed.AsFloat;
-      Sample.PowerGenKw    := Single(fGen.AsFloat);
-      Sample.PowerLoadKw   := Single(fLoad.AsFloat);
-      Sample.MaxTempC      := Single(fTemp.AsFloat);
-      Sample.AvgO2Pct      := Single(fO2.AsFloat);
+      Sample.SimElapsedSec := SafeFloat(fElapsed.AsFloat, 0.0, 1e9, 0.0);
+      Sample.PowerGenKw    := Single(SafeFloat(fGen.AsFloat, 0.0, 500.0, 0.0));
+      Sample.PowerLoadKw   := Single(SafeFloat(fLoad.AsFloat, 0.0, 500.0, 0.0));
+      Sample.MaxTempC      := Single(SafeFloat(fTemp.AsFloat, -100.0, 150.0, DEF_CABIN_TEMP_INIT_C));
+      Sample.AvgO2Pct      := Single(SafeFloat(fO2.AsFloat, 0.0, 50.0, DEF_O2_PARTIAL_INIT_KPA));
       PushTelemetrySample(ASnap, Sample);
       Q.Next;
     end;
@@ -1129,15 +1449,13 @@ var
   OrbitFrac, SunlitFrac: Double;
   I: Integer;
 begin
-  // Compute HH:MM clock within the current simulation day
   DaySec := Trunc(ASnap.SimElapsedSec) mod 86400;
   if DaySec < 0 then
     DaySec := 0;
   ASnap.SimHour   := Integer(DaySec div 3600);
   ASnap.SimMinute := Integer((DaySec mod 3600) div 60);
 
-  // Derive sunlit / eclipse phase from orbital angle (0..360 deg)
-  OrbitFrac  := (ASnap.OrbitAngleDeg - (360.0 * Int(ASnap.OrbitAngleDeg / 360.0))) / 360.0;
+  OrbitFrac := (ASnap.OrbitAngleDeg - (360.0 * Int(ASnap.OrbitAngleDeg / 360.0))) / 360.0;
   if OrbitFrac < 0.0 then
     OrbitFrac := OrbitFrac + 1.0;
 
@@ -1153,7 +1471,6 @@ begin
     ASnap.PhaseRemainingSec := (1.0 - OrbitFrac) * DEF_ORBIT_DURATION_SEC;
   end;
 
-  // Count completed orbital experiments
   ASnap.CompletedExperiments := 0;
   for I := 0 to ASnap.ResearchCount - 1 do
     if ASnap.Research[I].IsCompleted then
@@ -1169,6 +1486,7 @@ function TSaveLoadService.SaveGame(
 ): Boolean;
 var
   UidMap: TUidMapArray;
+  HashStr: string;
 begin
   Result := False;
   FLastError := '';
@@ -1179,11 +1497,14 @@ begin
     Exit;
   end;
 
-  if ASlotID < 1 then
+  if (ASlotID < MIN_SAVE_SLOT_ID) or (ASlotID > MAX_SAVE_SLOT_ID) then
   begin
-    FLastError := 'SaveGame failed: slot ID must be >= 1.';
+    FLastError := Format('SaveGame failed: slot ID must be between %d and %d.',
+      [MIN_SAVE_SLOT_ID, MAX_SAVE_SLOT_ID]);
     Exit;
   end;
+
+  HashStr := ComputeSaveIntegrityHash(AState);
 
   FDB.Lock;
   try
@@ -1195,7 +1516,7 @@ begin
 
     try
       ClearSlotData(ASlotID);
-      SaveSlotHeader(ASlotID, ASlotName, AState);
+      SaveSlotHeader(ASlotID, ASlotName, AState, HashStr);
       SaveModules(ASlotID, AState.Snapshot, UidMap);
       SaveBulkheads(ASlotID, AState.Snapshot, UidMap);
       SaveCrew(ASlotID, AState.Snapshot, UidMap);
@@ -1222,6 +1543,9 @@ begin
 end;
 
 function TSaveLoadService.LoadGame(ASlotID: Integer; out AState: TSaveGameState): Boolean;
+var
+  StoredHash, CalcHash: string;
+  StoredOfficial: Boolean;
 begin
   Result := False;
   FLastError := '';
@@ -1230,6 +1554,12 @@ begin
   if (FDB = nil) or (not FDB.IsConnected) then
   begin
     FLastError := 'LoadGame failed: database is not connected.';
+    Exit;
+  end;
+
+  if (ASlotID < MIN_SAVE_SLOT_ID) or (ASlotID > MAX_SAVE_SLOT_ID) then
+  begin
+    FLastError := 'LoadGame failed: slot ID out of valid range.';
     Exit;
   end;
 
@@ -1242,7 +1572,7 @@ begin
     end;
 
     try
-      if not LoadSlotHeader(ASlotID, AState) then
+      if not LoadSlotHeader(ASlotID, AState, StoredHash, StoredOfficial) then
       begin
         FDB.RollbackTransaction;
         Exit(False);
@@ -1257,9 +1587,22 @@ begin
       LoadTelemetryHistory(ASlotID, AState.Snapshot);
       LoadEventLogs(ASlotID, AState);
 
+      SanitizeLoadedState(AState);
+
+      // Verify salted SHA-256 signature (allow unsealed fresh seed slot at SimElapsedSec = 0)
+      if (StoredHash = '') and (AState.Snapshot.SimElapsedSec <= 0.1) and StoredOfficial then
+        AState.IntegrityState := isOfficial
+      else
+      begin
+        CalcHash := ComputeSaveIntegrityHash(AState);
+        if StoredOfficial and (StoredHash <> '') and (StoredHash = CalcHash) then
+          AState.IntegrityState := isOfficial
+        else
+          AState.IntegrityState := isTamperedSave;
+      end;
+
       RecomputeDerivedSnapshotFields(AState.Snapshot);
 
-      // End read-only snapshot transaction cleanly
       FDB.RollbackTransaction;
       Result := True;
     except
@@ -1283,6 +1626,12 @@ begin
   if (FDB = nil) or (not FDB.IsConnected) then
   begin
     FLastError := 'DeleteSlot failed: database is not connected.';
+    Exit;
+  end;
+
+  if (ASlotID < MIN_SAVE_SLOT_ID) or (ASlotID > MAX_SAVE_SLOT_ID) then
+  begin
+    FLastError := 'DeleteSlot failed: slot ID out of valid range.';
     Exit;
   end;
 
@@ -1348,7 +1697,8 @@ function TSaveLoadService.ListSaveSlots(out ASlots: TSaveSlotInfoArray): Boolean
 var
   Q: TSQLQuery;
   Count: Integer;
-  fID, fName, fScen, fDay, fElap, fAlt, fScore, fSafe, fUpd: TField;
+  Scen: TOrbitScenarioType;
+  fID, fName, fScen, fDay, fElap, fAlt, fScore, fSafe, fOff, fUpd: TField;
 begin
   SetLength(ASlots, 0);
   Result := False;
@@ -1370,7 +1720,7 @@ begin
 
     Q := FDB.CreateQuery(
       'SELECT slot_id, slot_name, orbit_scenario_id, sim_day, sim_elapsed_sec,' +
-      '       altitude_km, mission_score, safety_index_pct, updated_at ' +
+      '       altitude_km, mission_score, safety_index_pct, is_official, updated_at ' +
       'FROM save_slots ORDER BY slot_id ASC;'
     );
     try
@@ -1384,6 +1734,7 @@ begin
         fAlt   := Q.FieldByName('altitude_km');
         fScore := Q.FieldByName('mission_score');
         fSafe  := Q.FieldByName('safety_index_pct');
+        fOff   := Q.FieldByName('is_official');
         fUpd   := Q.FieldByName('updated_at');
 
         Count := 0;
@@ -1394,12 +1745,16 @@ begin
 
           ASlots[Count].SlotID         := fID.AsInteger;
           ASlots[Count].SlotName       := fName.AsString;
-          ASlots[Count].ScenarioType   := CodeToScenarioType(fScen.AsString);
+          if TryCodeToScenarioType(fScen.AsString, Scen) then
+            ASlots[Count].ScenarioType := Scen
+          else
+            ASlots[Count].ScenarioType := osNominal;
           ASlots[Count].SimDay         := fDay.AsInteger;
           ASlots[Count].SimElapsedSec  := fElap.AsFloat;
           ASlots[Count].AltitudeKm     := fAlt.AsFloat;
           ASlots[Count].MissionScore   := fScore.AsInteger;
           ASlots[Count].SafetyIndexPct := fSafe.AsFloat;
+          ASlots[Count].IsOfficial     := (fOff.AsInteger <> 0);
           ASlots[Count].UpdatedAt      := fUpd.AsString;
           Inc(Count);
           Q.Next;
@@ -1424,4 +1779,3 @@ begin
 end;
 
 end.
-

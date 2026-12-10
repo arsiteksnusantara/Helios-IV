@@ -34,7 +34,7 @@ type
     Top-level deterministic simulation orchestrator for HELIOS-IV.
     Owns TStationModel, all physics subsystems (EPS, ATCS, ECLSS, Orbital GNC),
     TEventDirector, research contracts, cargo resupply logistics, crew task/repair
-    progression, and mission victory/failure evaluation. }
+    progression, anti-tamper integrity state, and mission outcome evaluation. }
   TWorldManager = class
   private
     FStation: TStationModel;
@@ -47,9 +47,12 @@ type
     FBalancing: TBalancingConfig;
     FModuleCatalog: TModuleCatalogArray;
     FEventConfig: TEventDirectorConfig;
+    FConfigIntegrity: TIntegrityState;
+    FSessionIntegrity: TIntegrityState;
 
     FResearch: array[0..MAX_RESEARCH_PROJECTS - 1] of TResearchProjectRec;
     FResearchCount: Integer;
+    FSciLabPauseRemSec: Double;
 
     FSimElapsedSec: Double;
     FSimDay: Integer;
@@ -60,10 +63,12 @@ type
     FAutoShedPriority: TAutoShedPriority;
 
     FPerformanceScore: Integer;
+    FPerformanceScoreFloat: Double;
     FSafeTimeSec: Double;
     FTotalTrackedSec: Double;
 
     FNextCargoArrivalSec: Double;
+    FNextCargoCapacityKg: Double;
     FCargoDelayPending: Boolean;
     FPendingCargoManifest: TCargoManifest;
 
@@ -82,8 +87,16 @@ type
     );
 
     procedure InitDefaultResearchProjects;
-    procedure ResetCargoSchedule(ADelayDays: Integer = 0);
+    procedure BuildScaledManifest(ACapacityKg: Double; out AManifest: TCargoManifest);
+    procedure ScheduleNextRegularCargo;
+    procedure ScheduleDelayedCargo(ADelayDays: Integer; ACapacityKg: Double);
 
+    procedure AdjustScore(ADelta: Double); inline;
+    procedure AdvanceResearchProject(
+      AProjIdx: Integer;
+      ADeltaPct: Double;
+      ALabUID: Integer
+    );
     procedure ProcessCrewTasksAndTransit(
       ADtSec: Double;
       ASolarStormActive: Boolean
@@ -165,6 +178,7 @@ type
     property IsPaused: Boolean read FIsPaused;
     property MissionState: TMissionState read FMissionState;
     property ScenarioType: TOrbitScenarioType read FScenarioType;
+    property IntegrityState: TIntegrityState read FSessionIntegrity;
     property SimElapsedSec: Double read FSimElapsedSec;
     property SimDay: Integer read FSimDay;
     property OnAlert: TWorldAlertCallback read FOnAlert write FOnAlert;
@@ -176,16 +190,17 @@ const
   INV_SECONDS_PER_HOUR      = 1.0 / SECONDS_PER_HOUR;
   INV_SECONDS_PER_DAY       = 1.0 / SECONDS_PER_DAY;
   CREW_TRANSIT_HOP_SEC      = 5.0;
-  RESEARCH_BASE_RATE_PCT_HR = 4.5;  // ~22.2 sim-hours per experiment at 1.0x speed
-  DEBRIS_AVOID_SCORE_BONUS  = 25;
-  REBOOST_SCORE_PENALTY     = 5;
-  SHED_SCORE_PENALTY_MIN    = 15;
+  DEBRIS_AVOID_SCORE_BONUS  = 25.0;
+  REBOOST_SCORE_PENALTY     = 5.0;
+  SHED_SCORE_PENALTY_HR     = 12.0; // -12 pts/hr per auto-shed module
   UNSAFE_SCORE_DECAY_PTS_HR = 12.0;
   SAFE_SCORE_REGEN_PTS_HR   = 3.0;
 
-function ClampD(AVal, AMin, AMax: Double): Double; inline;
+function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
 begin
-  if AVal < AMin then
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
     Result := AMin
   else if AVal > AMax then
     Result := AMax
@@ -211,41 +226,53 @@ begin
 
   if AConfigLoader <> nil then
   begin
-    FBalancing     := AConfigLoader.Balancing;
-    FModuleCatalog := AConfigLoader.ModuleCatalog;
-    FEventConfig   := AConfigLoader.EventConfig;
+    FBalancing       := AConfigLoader.Balancing;
+    FModuleCatalog   := AConfigLoader.ModuleCatalog;
+    FEventConfig     := AConfigLoader.EventConfig;
+    FConfigIntegrity := AConfigLoader.IntegrityState;
   end
   else
   begin
     FillChar(FBalancing, SizeOf(FBalancing), 0);
     FillChar(FModuleCatalog, SizeOf(FModuleCatalog), 0);
     FillChar(FEventConfig, SizeOf(FEventConfig), 0);
-    FBalancing.ContractDurationDays := DEF_CONTRACT_DAYS;
-    FBalancing.MinSafetyIndexWin := DEF_MIN_SAFETY_WIN_PCT;
-    FBalancing.TargetExperimentsWin := DEF_TARGET_EXPERIMENTS;
+    FConfigIntegrity := isModdedConfig;
+
+    FBalancing.ContractDurationDays      := DEF_CONTRACT_DAYS;
+    FBalancing.MinSafetyIndexWin         := DEF_MIN_SAFETY_WIN_PCT;
+    FBalancing.TargetExperimentsWin      := DEF_TARGET_EXPERIMENTS;
     FBalancing.CriticalDeorbitAltitudeKm := DEF_DEORBIT_ALT_KM;
-    FBalancing.NominalAltitudeKm := DEF_NOMINAL_ALT_KM;
-    FBalancing.SafeMinAltitudeKm := DEF_SAFE_MIN_ALT_KM;
-    FBalancing.CriticalAltitudeKm := DEF_CRITICAL_ALT_KM;
-    FBalancing.NominalVelocityKms := DEF_NOMINAL_VEL_KMS;
-    FBalancing.InitialPerformanceScore := 900;
-    FBalancing.MaxPerformanceScore := 1000;
+    FBalancing.NominalAltitudeKm         := DEF_NOMINAL_ALT_KM;
+    FBalancing.SafeMinAltitudeKm         := DEF_SAFE_MIN_ALT_KM;
+    FBalancing.CriticalAltitudeKm        := DEF_CRITICAL_ALT_KM;
+    FBalancing.NominalVelocityKms        := DEF_NOMINAL_VEL_KMS;
+    FBalancing.InitialPerformanceScore   := DEF_INIT_SCORE;
+    FBalancing.MaxPerformanceScore       := DEF_MAX_SCORE;
+    FBalancing.SciLabUnmannedPctDay      := 10.0;
+    FBalancing.SciLabMannedPctDay        := 25.0;
+    FBalancing.BioLabUnmannedPctDay      := 8.0;
+    FBalancing.BioLabMannedPctDay        := 22.0;
+    FBalancing.DebrisBurnPauseHours      := 2.0;
     FBalancing.CargoResupplyIntervalDays := 7;
-    FBalancing.CargoStandardCapacityKg := 1200.0;
-    FBalancing.CargoEmergencyCapacityKg := 750.0;
-    FBalancing.CargoEmergencyDelayDays := 1;
+    FBalancing.CargoStandardCapacityKg   := 1200.0;
+    FBalancing.CargoEmergencyCapacityKg  := 750.0;
+    FBalancing.CargoEmergencyDelayDays   := 1;
+    FBalancing.CargoRescheduleMinDays    := 2;
+    FBalancing.CargoRescheduleMaxDays    := 4;
     FBalancing.CargoEmergencyScorePenalty := 40;
-    FBalancing.DefaultCargoManifest.O2Kg := 120.0;
-    FBalancing.DefaultCargoManifest.WaterL := 300.0;
-    FBalancing.DefaultCargoManifest.HydrazineKg := 500.0;
+    FBalancing.DefaultCargoManifest.O2Kg         := 120.0;
+    FBalancing.DefaultCargoManifest.WaterL       := 300.0;
+    FBalancing.DefaultCargoManifest.HydrazineKg  := 500.0;
     FBalancing.DefaultCargoManifest.SparePartsKg := 280.0;
   end;
 
-  FStation := TStationModel.Create;
-  FEPS     := TSysPowerEPS.Create;
-  FATCS    := TSysThermalATCS.Create;
-  FECLSS   := TSysLifeSupportECLSS.Create;
-  FGNC     := TSysOrbitalGNC.Create;
+  FSessionIntegrity := FConfigIntegrity;
+
+  FStation  := TStationModel.Create;
+  FEPS      := TSysPowerEPS.Create;
+  FATCS     := TSysThermalATCS.Create;
+  FECLSS    := TSysLifeSupportECLSS.Create;
+  FGNC      := TSysOrbitalGNC.Create;
   FDirector := TEventDirector.Create;
   FDirector.OnNotify := @HandleDirectorNotice;
 
@@ -281,6 +308,19 @@ procedure TWorldManager.HandleDirectorNotice(
 );
 begin
   EmitAlert(ASeverity, AMessage, ATargetModuleUID);
+end;
+
+procedure TWorldManager.AdjustScore(ADelta: Double);
+begin
+  if IsNan(ADelta) or IsInfinite(ADelta) then
+    Exit;
+  FPerformanceScoreFloat := SafeClampD(
+    FPerformanceScoreFloat + ADelta,
+    0.0,
+    Double(FBalancing.MaxPerformanceScore),
+    FPerformanceScoreFloat
+  );
+  FPerformanceScore := ClampI(Round(FPerformanceScoreFloat), 0, FBalancing.MaxPerformanceScore);
 end;
 
 procedure TWorldManager.InitDefaultResearchProjects;
@@ -328,7 +368,22 @@ begin
   FResearch[4].IsCompleted := False;
 end;
 
-procedure TWorldManager.ResetCargoSchedule(ADelayDays: Integer);
+procedure TWorldManager.BuildScaledManifest(ACapacityKg: Double; out AManifest: TCargoManifest);
+var
+  Scale: Double;
+begin
+  if FBalancing.CargoStandardCapacityKg > 1e-6 then
+    Scale := SafeClampD(ACapacityKg / FBalancing.CargoStandardCapacityKg, 0.1, 1.0, 1.0)
+  else
+    Scale := 1.0;
+
+  AManifest.O2Kg         := FBalancing.DefaultCargoManifest.O2Kg * Scale;
+  AManifest.WaterL       := FBalancing.DefaultCargoManifest.WaterL * Scale;
+  AManifest.HydrazineKg  := FBalancing.DefaultCargoManifest.HydrazineKg * Scale;
+  AManifest.SparePartsKg := FBalancing.DefaultCargoManifest.SparePartsKg * Scale;
+end;
+
+procedure TWorldManager.ScheduleNextRegularCargo;
 var
   IntervalSec: Double;
 begin
@@ -337,9 +392,18 @@ begin
   else
     IntervalSec := 7.0 * SECONDS_PER_DAY;
 
-  FNextCargoArrivalSec := FSimElapsedSec + IntervalSec + (ADelayDays * SECONDS_PER_DAY);
-  FCargoDelayPending := False;
-  FPendingCargoManifest := FBalancing.DefaultCargoManifest;
+  FNextCargoArrivalSec := FSimElapsedSec + IntervalSec;
+  FNextCargoCapacityKg := FBalancing.CargoStandardCapacityKg;
+  FCargoDelayPending   := False;
+  BuildScaledManifest(FNextCargoCapacityKg, FPendingCargoManifest);
+end;
+
+procedure TWorldManager.ScheduleDelayedCargo(ADelayDays: Integer; ACapacityKg: Double);
+begin
+  FNextCargoArrivalSec := FSimElapsedSec + (Max(1, ADelayDays) * SECONDS_PER_DAY);
+  FNextCargoCapacityKg := SafeClampD(ACapacityKg, 250.0, FBalancing.CargoStandardCapacityKg, FBalancing.CargoStandardCapacityKg);
+  FCargoDelayPending   := False;
+  BuildScaledManifest(FNextCargoCapacityKg, FPendingCargoManifest);
 end;
 
 procedure TWorldManager.StartNewMission(AScenario: TOrbitScenarioType);
@@ -348,6 +412,8 @@ var
   InitAlt: Double;
 begin
   FScenarioType := AScenario;
+  FSessionIntegrity := FConfigIntegrity;
+
   ScenCfg := FEventConfig.Scenarios[AScenario];
   if ScenCfg.InitialAltitudeKm > 100.0 then
     InitAlt := ScenCfg.InitialAltitudeKm
@@ -361,10 +427,12 @@ begin
   FMissionState := msRunning;
   FAutoShedPriority := aspNonEssential;
 
-  FPerformanceScore := FBalancing.InitialPerformanceScore;
+  FPerformanceScore := ClampI(FBalancing.InitialPerformanceScore, 0, FBalancing.MaxPerformanceScore);
+  FPerformanceScoreFloat := Double(FPerformanceScore);
   FSafeTimeSec := 0.0;
   FTotalTrackedSec := 0.0;
   FTelemetryAccumSec := 0.0;
+  FSciLabPauseRemSec := 0.0;
 
   FStation.InitStarterStation(FModuleCatalog, FBalancing);
   FEPS.Reset;
@@ -374,7 +442,7 @@ begin
   FDirector.Reset;
 
   InitDefaultResearchProjects;
-  ResetCargoSchedule(0);
+  ScheduleNextRegularCargo;
 
   EmitAlert(
     asSystem,
@@ -388,7 +456,7 @@ procedure TWorldManager.LoadSaveGameState(const ASave: TSaveGameState);
 var
   I: Integer;
 begin
-  FSimElapsedSec := Max(0.0, ASave.Snapshot.SimElapsedSec);
+  FSimElapsedSec := SafeClampD(ASave.Snapshot.SimElapsedSec, 0.0, 1e9, 0.0);
   FSimDay := Max(1, ASave.Snapshot.SimDay);
   FTimeScale := TIME_SCALE_1X;
   FIsPaused := True; // Start paused on load so player can inspect telemetry safely
@@ -396,14 +464,23 @@ begin
   FScenarioType := ASave.Snapshot.ScenarioType;
   FAutoShedPriority := ASave.Snapshot.AutoShedPriority;
 
-  FPerformanceScore := ClampI(ASave.Snapshot.MissionScore, 0, FBalancing.MaxPerformanceScore);
-  FSafeTimeSec := Max(0.0, ASave.SafeTimeSec);
-  FTotalTrackedSec := Max(0.0, ASave.TotalTrackedSec);
-  FTelemetryAccumSec := 0.0;
+  // Combine config and save integrity states
+  if (FConfigIntegrity <> isOfficial) then
+    FSessionIntegrity := FConfigIntegrity
+  else
+    FSessionIntegrity := ASave.IntegrityState;
 
-  FNextCargoArrivalSec := ASave.Snapshot.NextCargoArrivalSec;
-  FCargoDelayPending := ASave.Snapshot.CargoDelayPending;
-  FPendingCargoManifest := FBalancing.DefaultCargoManifest;
+  FPerformanceScore := ClampI(ASave.Snapshot.MissionScore, 0, FBalancing.MaxPerformanceScore);
+  FPerformanceScoreFloat := Double(FPerformanceScore);
+  FSafeTimeSec := SafeClampD(ASave.SafeTimeSec, 0.0, 1e9, 0.0);
+  FTotalTrackedSec := SafeClampD(ASave.TotalTrackedSec, 0.0, 1e9, 0.0);
+  FTelemetryAccumSec := 0.0;
+  FSciLabPauseRemSec := 0.0;
+
+  FNextCargoArrivalSec := SafeClampD(ASave.Snapshot.NextCargoArrivalSec, 0.0, 1e9, FSimElapsedSec + 604800.0);
+  FNextCargoCapacityKg := SafeClampD(ASave.NextCargoCapacityKg, 250.0, FBalancing.CargoStandardCapacityKg, FBalancing.CargoStandardCapacityKg);
+  FCargoDelayPending   := ASave.Snapshot.CargoDelayPending;
+  BuildScaledManifest(FNextCargoCapacityKg, FPendingCargoManifest);
 
   FStation.LoadFromSnapshot(ASave.Snapshot, FModuleCatalog);
   FEPS.Reset;
@@ -425,6 +502,9 @@ begin
   end
   else
     InitDefaultResearchProjects;
+
+  if FSessionIntegrity <> isOfficial then
+    EmitAlert(asWarning, 'WARNING: Session marked SANDBOX/MODDED due to config or save integrity mismatch.', 0);
 end;
 
 procedure TWorldManager.ExportSaveGameState(
@@ -440,6 +520,8 @@ begin
   InitEmptySaveGameState(ASave);
   ASave.SlotID := ASlotID;
   ASave.SlotName := ASlotName;
+  ASave.IntegrityState := FSessionIntegrity;
+  ASave.NextCargoCapacityKg := FNextCargoCapacityKg;
   BuildSnapshot(ASave.Snapshot);
 
   ASave.SafeTimeSec := FSafeTimeSec;
@@ -492,6 +574,33 @@ begin
     ACrew.BeginTransitHop(NextHopUID, FromMod.GetWorldCenter, ToMod.GetWorldCenter, CREW_TRANSIT_HOP_SEC);
 end;
 
+procedure TWorldManager.AdvanceResearchProject(
+  AProjIdx: Integer;
+  ADeltaPct: Double;
+  ALabUID: Integer
+);
+begin
+  if (AProjIdx < 0) or (AProjIdx >= FResearchCount) or (ADeltaPct <= 0.0) then
+    Exit;
+  if FResearch[AProjIdx].IsCompleted or (not FResearch[AProjIdx].IsActive) then
+    Exit;
+
+  FResearch[AProjIdx].ProgressPct := Min(100.0, FResearch[AProjIdx].ProgressPct + ADeltaPct);
+  if FResearch[AProjIdx].ProgressPct >= 100.0 then
+  begin
+    FResearch[AProjIdx].ProgressPct := 100.0;
+    FResearch[AProjIdx].IsCompleted := True;
+    FResearch[AProjIdx].IsActive    := False;
+    AdjustScore(50.0);
+    EmitAlert(
+      asSystem,
+      Format('SYSTEM: Orbital experiment %s (%s) completed!',
+        [string(FResearch[AProjIdx].ProjectCode), string(FResearch[AProjIdx].Title)]),
+      ALabUID
+    );
+  end;
+end;
+
 procedure TWorldManager.ProcessCrewTasksAndTransit(
   ADtSec: Double;
   ASolarStormActive: Boolean
@@ -499,15 +608,23 @@ procedure TWorldManager.ProcessCrewTasksAndTransit(
 var
   I, J, HabUID, ShelterUID: Integer;
   CrewEnt: TCrewEntity;
-  CurMod, TgtMod: TModuleEntity;
-  DtHours, SpeedMult, RepairRateHr, DeltaPct, PartsNeedKg, PartsUsedKg: Double;
-  ResActive: Boolean;
+  CurMod, TgtMod, LabMod: TModuleEntity;
+  DtHours, DayFrac, SpeedMult, RepairRateHr, DeltaPct, PartsNeedKg, PartsUsedKg: Double;
+  RatePctDay: Double;
+  ResActive, LabHasCrew: Boolean;
+  ProjManned: array[0..MAX_RESEARCH_PROJECTS - 1] of Boolean;
 begin
   DtHours := ADtSec * INV_SECONDS_PER_HOUR;
+  DayFrac := ADtSec * INV_SECONDS_PER_DAY;
   HabUID := FStation.FindPrimaryHabUID;
   ShelterUID := FStation.FindRadiationShelterUID;
 
-  // Reset active research flag per lab; set True below if a crew member is actively working
+  if FSciLabPauseRemSec > 0.0 then
+    FSciLabPauseRemSec := Max(0.0, FSciLabPauseRemSec - ADtSec);
+
+  FillChar(ProjManned, SizeOf(ProjManned), 0);
+
+  // Reset active research flag per lab; re-enabled below for manned or unmanned active labs
   for I := 0 to FStation.ModuleCount - 1 do
     if FStation.Modules[I].ModuleType in [mtSciLab, mtBioLab] then
       FStation.Modules[I].SetResearchRunning(False);
@@ -613,6 +730,11 @@ begin
           begin
             AdvanceCrewTowardModule(CrewEnt, TgtMod.UID, ADtSec, True);
           end
+          else if (TgtMod.ModuleType = mtSciLab) and (FSciLabPauseRemSec > 0.0) then
+          begin
+            // Microgravity disturbance after debris avoidance burn pauses SCILAB temporarily
+            TgtMod.SetResearchRunning(False);
+          end
           else
           begin
             ResActive := False;
@@ -622,24 +744,16 @@ begin
                  (FResearch[J].RequiredModuleType = TgtMod.ModuleType) then
               begin
                 ResActive := True;
+                ProjManned[J] := True;
                 SpeedMult := CrewEnt.GetWorkSpeedMultiplier(CurMod, FBalancing);
-                DeltaPct := RESEARCH_BASE_RATE_PCT_HR * SpeedMult * DtHours;
-                FResearch[J].ProgressPct := Min(100.0, FResearch[J].ProgressPct + DeltaPct);
-                CrewEnt.StatePtr^.TaskProgressPct := FResearch[J].ProgressPct;
+                if TgtMod.ModuleType = mtSciLab then
+                  RatePctDay := FBalancing.SciLabMannedPctDay
+                else
+                  RatePctDay := FBalancing.BioLabMannedPctDay;
 
-                if FResearch[J].ProgressPct >= 100.0 then
-                begin
-                  FResearch[J].ProgressPct := 100.0;
-                  FResearch[J].IsCompleted := True;
-                  FResearch[J].IsActive := False;
-                  FPerformanceScore := Min(FBalancing.MaxPerformanceScore, FPerformanceScore + 50);
-                  EmitAlert(
-                    asSystem,
-                    Format('SYSTEM: Orbital experiment %s (%s) completed!',
-                      [string(FResearch[J].ProjectCode), string(FResearch[J].Title)]),
-                    TgtMod.UID
-                  );
-                end;
+                DeltaPct := RatePctDay * SpeedMult * DayFrac;
+                AdvanceResearchProject(J, DeltaPct, TgtMod.UID);
+                CrewEnt.StatePtr^.TaskProgressPct := FResearch[J].ProgressPct;
                 Break;
               end;
             end;
@@ -654,6 +768,39 @@ begin
     end;
 
     CrewEnt.UpdateStamina(ADtSec, CurMod, ASolarStormActive, FBalancing);
+  end;
+
+  // Unmanned automated research progression for online labs with active contracts
+  for J := 0 to FResearchCount - 1 do
+  begin
+    if (not FResearch[J].IsActive) or FResearch[J].IsCompleted or ProjManned[J] then
+      Continue;
+
+    LabMod := FStation.FindModuleByType(FResearch[J].RequiredModuleType);
+    if (LabMod = nil) or (not LabMod.EffectivePowerOnline) then
+      Continue;
+    if (LabMod.ModuleType = mtSciLab) and (FSciLabPauseRemSec > 0.0) then
+      Continue;
+
+    LabHasCrew := False;
+    for I := 0 to FStation.CrewCount - 1 do
+      if (FStation.Crew[I].TaskType = ctResearch) and
+         (FStation.Crew[I].CurrentModuleUID = LabMod.UID) and
+         (not FStation.Crew[I].InTransit) then
+      begin
+        LabHasCrew := True;
+        Break;
+      end;
+
+    if not LabHasCrew then
+    begin
+      LabMod.SetResearchRunning(True);
+      if LabMod.ModuleType = mtSciLab then
+        RatePctDay := FBalancing.SciLabUnmannedPctDay
+      else
+        RatePctDay := FBalancing.BioLabUnmannedPctDay;
+      AdvanceResearchProject(J, RatePctDay * DayFrac, LabMod.UID);
+    end;
   end;
 end;
 
@@ -688,7 +835,7 @@ begin
          FPendingCargoManifest.HydrazineKg, FPendingCargoManifest.SparePartsKg]),
       2
     );
-    ResetCargoSchedule(0);
+    ScheduleNextRegularCargo;
   end;
 end;
 
@@ -728,13 +875,9 @@ begin
     ScoreDelta := ScoreDelta - AEvtRes.SafetyPenaltyPoints;
 
   if APwrRes.ShedModuleCount > 0 then
-    ScoreDelta := ScoreDelta - (SHED_SCORE_PENALTY_MIN * APwrRes.ShedModuleCount * (ADtSec / 60.0));
+    ScoreDelta := ScoreDelta - (SHED_SCORE_PENALTY_HR * APwrRes.ShedModuleCount * (ADtSec * INV_SECONDS_PER_HOUR));
 
-  FPerformanceScore := ClampI(
-    FPerformanceScore + Round(ScoreDelta),
-    0,
-    FBalancing.MaxPerformanceScore
-  );
+  AdjustScore(ScoreDelta);
 end;
 
 procedure TWorldManager.EvaluateMissionOutcome;
@@ -743,10 +886,10 @@ var
   SafetyPct: Double;
   I: Integer;
 begin
-  if FMissionState = msEndless then
+  if not (FMissionState in [msRunning, msEndless]) then
     Exit;
 
-  // Failure conditions
+  // Survival failure conditions apply in BOTH standard contract and Endless mode
   if FECLSS.LastResult.FatalLifeSupportTriggered or FECLSS.LastResult.AllHabitableDecompressed then
   begin
     FMissionState := msGameOverDecompression;
@@ -755,11 +898,19 @@ begin
     Exit;
   end;
 
-  if (FEPS.BlackoutSec >= 1800.0) or FATCS.LastResult.AnyCabinFatalTemp then
+  if FEPS.LastResult.FatalBlackoutTriggered then
+  begin
+    FMissionState := msGameOverBlackout;
+    FIsPaused := True;
+    EmitAlert(asCritical, 'CRITICAL: Mission failed — prolonged total station blackout.', 0);
+    Exit;
+  end;
+
+  if FATCS.LastResult.FatalThermalTriggered then
   begin
     FMissionState := msGameOverLifeSupport;
     FIsPaused := True;
-    EmitAlert(asCritical, 'CRITICAL: Mission failed — habitability threshold exceeded beyond recovery.', 0);
+    EmitAlert(asCritical, 'CRITICAL: Mission failed — fatal cabin thermal exposure.', 0);
     Exit;
   end;
 
@@ -771,7 +922,7 @@ begin
     Exit;
   end;
 
-  // Victory check at end of 30-day contract
+  // Victory check only applies during the primary 30-day contract
   if (FMissionState = msRunning) and (FSimDay > FBalancing.ContractDurationDays) then
   begin
     CompletedCount := 0;
@@ -840,9 +991,11 @@ var
   EclssRes: TLifeSupportStepResult;
   OrbRes: TOrbitalStepResult;
   EvtRes: TEventStepResult;
-  StormActive: Boolean;
+  StormActive, ValidDt: Boolean;
 begin
-  if (not FIsPaused) and (ADtSec > 0.0) and
+  ValidDt := (not IsNan(ADtSec)) and (not IsInfinite(ADtSec)) and (ADtSec > 0.0);
+
+  if (not FIsPaused) and ValidDt and
      (FMissionState in [msRunning, msEndless]) then
   begin
     FSimElapsedSec := FSimElapsedSec + ADtSec;
@@ -893,7 +1046,7 @@ begin
   end;
 
   BuildSnapshot(ASnap);
-  if (not FIsPaused) and (ADtSec > 0.0) then
+  if (not FIsPaused) and ValidDt then
     RecordTelemetryIfDue(ADtSec, FEPS.LastResult, FATCS.LastResult, FECLSS.LastResult, ASnap);
 end;
 
@@ -1011,7 +1164,7 @@ begin
   ASnap.ActiveAlertText := AlertMsg;
 
   if FTotalTrackedSec > 0.0 then
-    ASnap.SafetyIndexPct := ClampD((FSafeTimeSec / FTotalTrackedSec) * 100.0, 0.0, 100.0)
+    ASnap.SafetyIndexPct := SafeClampD((FSafeTimeSec / FTotalTrackedSec) * 100.0, 0.0, 100.0, 100.0)
   else
     ASnap.SafetyIndexPct := 100.0;
 
@@ -1231,7 +1384,7 @@ procedure TWorldManager.DoExecuteReboost(ATargetAltKm: Double);
 begin
   if FGNC.StartReboost(FStation, ATargetAltKm, FBalancing) then
   begin
-    FPerformanceScore := Max(0, FPerformanceScore - REBOOST_SCORE_PENALTY);
+    AdjustScore(-REBOOST_SCORE_PENALTY);
     EmitAlert(asInfo, Format('INFO: Thruster reboost burn initiated toward %.1f km.', [FGNC.TargetAltitudeKm]), 1);
   end
   else
@@ -1242,13 +1395,22 @@ procedure TWorldManager.DoExecuteDebrisAvoidance;
 var
   BonusKm: Double;
 begin
+  // Guard against farming score/altitude when no conjunction warning is active
+  if not FDirector.IsDebrisWarningActive then
+  begin
+    EmitAlert(asWarning, 'WARNING: No active debris conjunction warning to avoid.', 1);
+    Exit;
+  end;
+
   if FGNC.ExecuteDebrisAvoidance(FStation, FBalancing, BonusKm) then
   begin
     FDirector.ClearDebrisWarningAfterAvoidance;
-    FPerformanceScore := Min(FBalancing.MaxPerformanceScore, FPerformanceScore + DEBRIS_AVOID_SCORE_BONUS);
+    AdjustScore(DEBRIS_AVOID_SCORE_BONUS);
+    FSciLabPauseRemSec := Max(FSciLabPauseRemSec, FBalancing.DebrisBurnPauseHours * SECONDS_PER_HOUR);
     EmitAlert(
       asInfo,
-      Format('INFO: Debris avoidance maneuver completed (+%.2f km altitude).', [BonusKm]),
+      Format('INFO: Debris avoidance maneuver completed (+%.2f km altitude; SCILAB paused %.1fh).',
+        [BonusKm, FBalancing.DebrisBurnPauseHours]),
       1
     );
   end
@@ -1258,15 +1420,17 @@ end;
 
 procedure TWorldManager.DoConfirmCargoResupply;
 begin
-  if FSimElapsedSec >= FNextCargoArrivalSec then
+  if (not FCargoDelayPending) and (FSimElapsedSec >= FNextCargoArrivalSec) then
   begin
     FStation.ApplyCargoManifest(FPendingCargoManifest);
     EmitAlert(asInfo, 'INFO: Cargo resupply manifest transferred to station stores.', 2);
-    ResetCargoSchedule(0);
+    ScheduleNextRegularCargo;
   end;
 end;
 
 procedure TWorldManager.DoResolveCargoDelay(AEmergencyLaunch: Boolean);
+var
+  DelayDays, Span: Integer;
 begin
   if not FCargoDelayPending then
     Exit;
@@ -1274,45 +1438,80 @@ begin
   FDirector.ClearCargoDelayEvent;
   if AEmergencyLaunch then
   begin
-    FPendingCargoManifest.O2Kg := FBalancing.DefaultCargoManifest.O2Kg * 0.625;
-    FPendingCargoManifest.WaterL := FBalancing.DefaultCargoManifest.WaterL * 0.625;
-    FPendingCargoManifest.HydrazineKg := FBalancing.DefaultCargoManifest.HydrazineKg * 0.625;
-    FPendingCargoManifest.SparePartsKg := FBalancing.DefaultCargoManifest.SparePartsKg * 0.625;
-    FPerformanceScore := Max(0, FPerformanceScore - FBalancing.CargoEmergencyScorePenalty);
-    ResetCargoSchedule(FBalancing.CargoEmergencyDelayDays);
+    AdjustScore(-Double(FBalancing.CargoEmergencyScorePenalty));
+    ScheduleDelayedCargo(
+      FBalancing.CargoEmergencyDelayDays,
+      FBalancing.CargoEmergencyCapacityKg
+    );
     EmitAlert(
       asWarning,
       Format('WARNING: Emergency launch ordered (+%d day arrival, %.0f kg payload, -%d score).',
-        [FBalancing.CargoEmergencyDelayDays, FBalancing.CargoEmergencyCapacityKg,
+        [FBalancing.CargoEmergencyDelayDays, FNextCargoCapacityKg,
          FBalancing.CargoEmergencyScorePenalty]),
       2
     );
   end
   else
   begin
-    FPendingCargoManifest := FBalancing.DefaultCargoManifest;
-    ResetCargoSchedule(2);
-    EmitAlert(asInfo, 'INFO: Cargo resupply rescheduled (+2 days, full 1200 kg standard manifest).', 2);
+    Span := Max(0, FBalancing.CargoRescheduleMaxDays - FBalancing.CargoRescheduleMinDays);
+    DelayDays := FBalancing.CargoRescheduleMinDays + Random(Span + 1);
+    ScheduleDelayedCargo(DelayDays, FBalancing.CargoStandardCapacityKg);
+    EmitAlert(
+      asInfo,
+      Format('INFO: Cargo resupply rescheduled (+%d days, full %.0f kg standard manifest).',
+        [DelayDays, FNextCargoCapacityKg]),
+      2
+    );
   end;
 end;
 
 procedure TWorldManager.DoInstallModule(AModuleTypeOrd, AGridX, AGridY: Integer);
 var
   MT: TModuleType;
+  CostKg: Double;
   AddedMod: TModuleEntity;
 begin
-  if (AModuleTypeOrd < Ord(Low(TModuleType))) or (AModuleTypeOrd > Ord(High(TModuleType))) then
+  // Disallow invalid ordinals and manual CORE duplication
+  if (AModuleTypeOrd <= Ord(mtCore)) or (AModuleTypeOrd > Ord(High(TModuleType))) then
     Exit;
 
   MT := TModuleType(AModuleTypeOrd);
+  if not FStation.CanInstallModule(MT, AGridX, AGridY, FModuleCatalog) then
+  begin
+    EmitAlert(
+      asWarning,
+      Format('WARNING: Cannot install %s at (%d, %d) — invalid slot or module cap reached.',
+        [ModuleTypeToCode(MT), AGridX, AGridY]),
+      0
+    );
+    Exit;
+  end;
+
+  CostKg := Max(0.0, FModuleCatalog[MT].BuildSparePartsKg);
+  if (CostKg > 0.0) and (FStation.GetTotalSparePartsKg < CostKg) then
+  begin
+    EmitAlert(
+      asWarning,
+      Format('WARNING: Insufficient spare parts to install %s (requires %.0f kg).',
+        [ModuleTypeToCode(MT), CostKg]),
+      0
+    );
+    Exit;
+  end;
+
+  if CostKg > 0.0 then
+    FStation.ConsumeStationSpareParts(CostKg);
+
   AddedMod := FStation.AddModule(MT, AGridX, AGridY, FModuleCatalog, FBalancing);
   if AddedMod <> nil then
     EmitAlert(
       asSystem,
-      Format('SYSTEM: Module %s installed at grid (%d, %d).',
-        [ModuleTypeToCode(MT), AGridX, AGridY]),
+      Format('SYSTEM: Module %s installed at grid (%d, %d) (-%.0f kg spares).',
+        [ModuleTypeToCode(MT), AGridX, AGridY, CostKg]),
       AddedMod.UID
-    );
+    )
+  else if CostKg > 0.0 then
+    FStation.DistributeSpareParts(CostKg);
 end;
 
 procedure TWorldManager.DoStartResearchProject(AProjectID: Integer);
@@ -1356,6 +1555,10 @@ end;
 
 procedure TWorldManager.DoEnableEndlessMode;
 begin
+  // Only allow transitioning into Endless mode after earning contract victory
+  if FMissionState <> msVictory then
+    Exit;
+
   FMissionState := msEndless;
   FIsPaused := False;
   if FTimeScale = TIME_SCALE_PAUSE then

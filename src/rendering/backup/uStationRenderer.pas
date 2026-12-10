@@ -21,8 +21,9 @@ type
   { TStationRenderer
     High-performance 60 FPS Win32 orthographic schematic renderer for HELIOS-IV.
     Composes dirty-tracked static layers (TLayerCache), premultiplied alpha
-    sprites (TAssetSprites), zero-allocation 1x1 DIB overlay heatmaps, and
-    pre-allocated GDI vector primitives with zero per-frame heap allocations. }
+    sprites (TAssetSprites), vertical solar/radiator wings, blueprint corner
+    selection brackets ("TERPILIH"), floating module/alert callout pills, and
+    zero-allocation 1x1 DIB overlay heatmaps. }
   TStationRenderer = class
   private
     FCamera: TCamera2D;
@@ -89,6 +90,20 @@ type
       const ARect: TRect;
       APen: HPEN
     ); inline;
+    procedure DrawCornerBrackets(
+      ADestDC: HDC;
+      const ARect: TRect;
+      ACornerLen: Integer;
+      APen: HPEN
+    );
+    procedure DrawCalloutPill(
+      ADestDC: HDC;
+      ACenterX, ATopY: Integer;
+      const AText: ShortString;
+      AR, AG, AB, AA: Byte;
+      ABorderPen: HPEN;
+      ATextColor: COLORREF
+    );
     procedure DrawMiniBar(
       ADestDC: HDC;
       AX, AY, AW, AH: Integer;
@@ -133,26 +148,18 @@ type
     );
     destructor Destroy; override;
 
-    // Initializes procedural/override sprite caches once at startup.
     procedure Initialize(const ASpritesDir: string = '');
-
-    // Applies initial display and camera preferences from app_settings.ini.
     procedure ApplySettings(const ASettings: TAppSettings);
-
-    // Advances pulse animations and camera smoothing (call at 60 Hz).
     function UpdateAnimation(ADtSec: Single): Boolean;
 
-    // Executes the complete multi-layer frame render and blits to ATargetDC.
     procedure RenderFrame(
       ATargetDC: HDC;
       AWidth, AHeight: Integer;
       const ASnap: TSimSnapshot
     );
 
-    // Forces full layer cache invalidation (e.g., after loading a save game).
     procedure InvalidateCache; inline;
 
-    // Configures module placement ghost overlay on the schematic grid.
     procedure SetPlacementPreview(
       AActive: Boolean;
       AModType: TModuleType;
@@ -160,7 +167,6 @@ type
       AValid: Boolean
     ); inline;
 
-    // Camera framing shortcuts.
     procedure FocusOnStation(const ASnap: TSimSnapshot; AImmediate: Boolean = False);
     procedure FocusOnModule(
       const ASnap: TSimSnapshot;
@@ -168,7 +174,6 @@ type
       AImmediate: Boolean = False
     );
 
-    // Zero-allocation screen-space hit-testing for viewport interaction.
     function HitTestBulkhead(
       const ASnap: TSimSnapshot;
       AScreenX, AScreenY: Single
@@ -186,7 +191,6 @@ type
       out AGridX, AGridY: Integer
     ); inline;
 
-    // Properties
     property Camera: TCamera2D read FCamera;
     property Sprites: TAssetSprites read FSprites;
     property LayerCache: TLayerCache read FLayerCache;
@@ -212,12 +216,17 @@ function Win32AlphaBlend(
 const
   CLEARTYPE_QUALITY     = 5;
   DEG_TO_RAD            = Pi / 180.0;
-  MODULE_DRAW_RATIO     = 0.90;  // Module occupies 90% of tile width/height
+  MODULE_DRAW_RATIO     = 0.90;
   BULKHEAD_HIT_RADIUS   = 14.0;
   CREW_HIT_RADIUS       = 12.0;
   LABEL_MIN_ZOOM        = 0.50;
   DETAIL_BAR_MIN_ZOOM   = 0.60;
   NOISE_BAND_COUNT      = 14;
+
+  BADGE_SELECTED: ShortString  = 'TERPILIH';
+  BADGE_TEMP_WARN: ShortString = '! PERINGATAN SUHU';
+  BADGE_WARN: ShortString      = '! PERINGATAN';
+  BADGE_CRIT: ShortString      = '! KRITIS';
 
 function MakeColorRef(AR, AG, AB: Byte): COLORREF; inline;
 begin
@@ -252,7 +261,6 @@ begin
   Result := AState;
 end;
 
-// Zero-allocation fixed-point formatter (e.g., 21.4 + 'C' -> '21.4C')
 procedure AppendFixed1(
   var S: ShortString;
   AValue: Double;
@@ -420,12 +428,12 @@ var
 begin
   FPenSelect       := CreatePen(PS_SOLID, 2, MakeColorRef(0, 224, 255));
   FPenHover        := CreatePen(PS_SOLID, 1, MakeColorRef(155, 205, 240));
-  FPenWarning      := CreatePen(PS_SOLID, 2, MakeColorRef(255, 198, 48));
-  FPenCritical     := CreatePen(PS_SOLID, 3, MakeColorRef(255, 64, 64));
+  FPenWarning      := CreatePen(PS_SOLID, 2, MakeColorRef(255, 168, 52));
+  FPenCritical     := CreatePen(PS_SOLID, 2, MakeColorRef(255, 68, 68));
   FPenBuildValid   := CreatePen(PS_SOLID, 2, MakeColorRef(64, 232, 148));
   FPenBuildInvalid := CreatePen(PS_SOLID, 2, MakeColorRef(255, 76, 76));
   FPenNoise        := CreatePen(PS_SOLID, 1, MakeColorRef(170, 230, 255));
-  FPenBarBorder    := CreatePen(PS_SOLID, 1, MakeColorRef(14, 22, 34));
+  FPenBarBorder    := CreatePen(PS_SOLID, 1, MakeColorRef(64, 96, 128));
 
   FBrushBarBg    := CreateSolidBrush(MakeColorRef(16, 24, 36));
   FBrushBarGreen := CreateSolidBrush(MakeColorRef(62, 218, 134));
@@ -434,7 +442,7 @@ begin
   FBrushBarCyan  := CreateSolidBrush(MakeColorRef(72, 206, 250));
 
   FFontLabel := CreateFontA(
-    -12, 0, 0, 0, FW_BOLD, 0, 0, 0,
+    -11, 0, 0, 0, FW_BOLD, 0, 0, 0,
     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_PITCH or FF_SWISS, 'Segoe UI'
   );
@@ -444,7 +452,6 @@ begin
     CLEARTYPE_QUALITY, FIXED_PITCH or FF_MODERN, 'Consolas'
   );
 
-  // Create persistent 1x1 32-bit DIB section for zero-allocation alpha tinting
   FillChar(BMI, SizeOf(BMI), 0);
   BMI.bmiHeader.biSize        := SizeOf(TBitmapInfoHeader);
   BMI.bmiHeader.biWidth       := 1;
@@ -556,7 +563,6 @@ begin
   if (FTintPixelPtr = nil) or (AW <= 0) or (AH <= 0) or (AA = 0) then
     Exit;
 
-  // Premultiply RGB by alpha for AC_SRC_ALPHA hardware blend
   PR := (Cardinal(AR) * AA + 127) div 255;
   PG := (Cardinal(AG) * AA + 127) div 255;
   PB := (Cardinal(AB) * AA + 127) div 255;
@@ -584,6 +590,85 @@ begin
   Windows.Rectangle(ADestDC, ARect.Left, ARect.Top, ARect.Right, ARect.Bottom);
   SelectObject(ADestDC, OldBrush);
   SelectObject(ADestDC, OldPen);
+end;
+
+procedure TStationRenderer.DrawCornerBrackets(
+  ADestDC: HDC;
+  const ARect: TRect;
+  ACornerLen: Integer;
+  APen: HPEN
+);
+var
+  OldPen: HGDIOBJ;
+  L, T, R, B, C: Integer;
+begin
+  L := ARect.Left;
+  T := ARect.Top;
+  R := ARect.Right;
+  B := ARect.Bottom;
+  C := Min(ACornerLen, Min((R - L) div 3, (B - T) div 3));
+  if C < 4 then
+    C := 4;
+
+  OldPen := SelectObject(ADestDC, APen);
+  try
+    // Top-Left
+    Windows.MoveToEx(ADestDC, L, T + C, nil);
+    Windows.LineTo(ADestDC, L, T);
+    Windows.LineTo(ADestDC, L + C, T);
+
+    // Top-Right
+    Windows.MoveToEx(ADestDC, R - C, T, nil);
+    Windows.LineTo(ADestDC, R, T);
+    Windows.LineTo(ADestDC, R, T + C);
+
+    // Bottom-Left
+    Windows.MoveToEx(ADestDC, L, B - C, nil);
+    Windows.LineTo(ADestDC, L, B);
+    Windows.LineTo(ADestDC, L + C, B);
+
+    // Bottom-Right
+    Windows.MoveToEx(ADestDC, R - C, B, nil);
+    Windows.LineTo(ADestDC, R, B);
+    Windows.LineTo(ADestDC, R, B - C);
+  finally
+    SelectObject(ADestDC, OldPen);
+  end;
+end;
+
+procedure TStationRenderer.DrawCalloutPill(
+  ADestDC: HDC;
+  ACenterX, ATopY: Integer;
+  const AText: ShortString;
+  AR, AG, AB, AA: Byte;
+  ABorderPen: HPEN;
+  ATextColor: COLORREF
+);
+var
+  OldFont: HGDIOBJ;
+  Sz: TSize;
+  PillW, PillH, PillX: Integer;
+  Box: TRect;
+begin
+  if Length(AText) = 0 then
+    Exit;
+
+  OldFont := SelectObject(ADestDC, FFontLabel);
+  Sz.cx := 0;
+  Sz.cy := 0;
+  Windows.GetTextExtentPoint32A(ADestDC, @AText[1], Length(AText), Sz);
+
+  PillW := Sz.cx + 12;
+  PillH := Sz.cy + 4;
+  PillX := ACenterX - (PillW shr 1);
+
+  FillAlphaRect(ADestDC, PillX, ATopY, PillW, PillH, AR, AG, AB, AA);
+  Box := Classes.Rect(PillX, ATopY, PillX + PillW, ATopY + PillH);
+  StrokeRectGDI(ADestDC, Box, ABorderPen);
+
+  Windows.SetTextColor(ADestDC, ATextColor);
+  Windows.TextOutA(ADestDC, PillX + 6, ATopY + 2, @AText[1], Length(AText));
+  SelectObject(ADestDC, OldFont);
 end;
 
 procedure TStationRenderer.DrawMiniBar(
@@ -637,7 +722,6 @@ begin
   Windows.GetTextExtentPoint32A(ADestDC, @AText[1], Length(AText), Sz);
   DrawX := ACenterX - (Sz.cx shr 1);
 
-  // Subtle 1px drop shadow for readability over bright schematic highlights
   Windows.SetTextColor(ADestDC, MakeColorRef(8, 12, 18));
   Windows.TextOutA(ADestDC, DrawX + 1, AY + 1, @AText[1], Length(AText));
 
@@ -698,7 +782,6 @@ begin
   case FOverlayMode of
     omThermal:
       begin
-        // Smooth thermal gradient: Cold blue (0C) -> Nominal teal (21C) -> Amber (32C) -> Red (45C+)
         T := Clamp01((AMod.TemperatureC - 5.0) / 40.0);
         if T < 0.40 then
         begin
@@ -732,17 +815,14 @@ begin
         end
         else if AMod.CurrentPowerGenKw > AMod.CurrentPowerDrawKw then
         begin
-          // Net generator (Solar / sunlit Core)
           AR := 46; AG := 224; AB := 142; AA := 95;
         end
         else if AMod.CurrentPowerDrawKw > 4.0 then
         begin
-          // Heavy consumer
           AR := 255; AG := 176; AB := 42; AA := 95;
         end
         else
         begin
-          // Nominal powered consumer
           AR := 56; AG := 182; AB := 248; AA := 82;
         end;
       end;
@@ -751,7 +831,6 @@ begin
       begin
         if AMod.ModuleType = mtSolar then
         begin
-          // Unpressurized vacuum truss
           AR := 64; AG := 72; AB := 88; AA := 95;
         end
         else if AMod.HasLeak and AMod.LeakDetected then
@@ -798,7 +877,7 @@ begin
       begin
         if not AMod.PowerEnabled then
         begin
-          AText  := 'OFF';
+          AText  := 'MATI';
           AColor := MakeColorRef(175, 185, 200);
         end
         else
@@ -816,7 +895,7 @@ begin
       begin
         if AMod.ModuleType = mtSolar then
         begin
-          AText  := 'VAC';
+          AText  := 'VAKUM';
           AColor := MakeColorRef(160, 175, 195);
         end
         else
@@ -831,7 +910,6 @@ begin
         end;
       end;
   else
-    // omSchematic: show structural integrity percentage
     AppendIntStr(AText, Round(AMod.IntegrityPct), '%');
     if AMod.IntegrityPct < 50.0 then
       AColor := MakeColorRef(255, 96, 96)
@@ -890,7 +968,7 @@ var
   I: Integer;
   M: TModuleStateRec;
   ModRect: TRect;
-  CenterY, WingW, WingH, PlumeW, PlumeH, ModW: Integer;
+  CenterX, CenterY, WingW, WingH, PlumeW, PlumeH, ModW: Integer;
   FoldScale, AngleScale, Flicker: Single;
   WingOpacity: Byte;
 begin
@@ -905,14 +983,15 @@ begin
     if ModW < 8 then
       Continue;
 
-    // Frustum check with wing margin
-    if (ModRect.Right + ModW * 2 < 0) or (ModRect.Left - ModW * 2 > FLayerCache.Width) or
-       (ModRect.Bottom + ModW < 0) or (ModRect.Top - ModW > FLayerCache.Height) then
+    // Frustum check with vertical wing margin
+    if (ModRect.Right + ModW < 0) or (ModRect.Left - ModW > FLayerCache.Width) or
+       (ModRect.Bottom + ModW * 2 < 0) or (ModRect.Top - ModW * 2 > FLayerCache.Height) then
       Continue;
 
+    CenterX := (ModRect.Left + ModRect.Right) shr 1;
     CenterY := (ModRect.Top + ModRect.Bottom) shr 1;
 
-    // 1. Solar array wings (mtSolar full span, mtCore compact integrated arrays)
+    // 1. Vertical Solar array wings (top & bottom of CORE / SOLAR)
     if M.ModuleType in [mtSolar, mtCore] then
     begin
       if M.IsFolded then
@@ -923,36 +1002,36 @@ begin
       if M.SolarAutoTrack then
         AngleScale := 1.0
       else
-        AngleScale := Max(0.28, Abs(Cos(M.SolarAngleDeg * DEG_TO_RAD)));
+        AngleScale := Max(0.32, Abs(Cos(M.SolarAngleDeg * DEG_TO_RAD)));
 
       if M.ModuleType = mtSolar then
       begin
-        WingW := Max(6, Round(ModW * 1.15 * FoldScale));
-        WingH := Max(4, Round(ModW * 0.44 * AngleScale));
+        WingW := Max(6, Round(ModW * 0.56 * AngleScale));
+        WingH := Max(8, Round(ModW * 1.45 * FoldScale));
       end
       else
       begin
-        WingW := Max(4, Round(ModW * 0.58 * FoldScale));
-        WingH := Max(4, Round(ModW * 0.28 * AngleScale));
+        WingW := Max(6, Round(ModW * 0.44 * AngleScale));
+        WingH := Max(6, Round(ModW * 1.05 * FoldScale));
       end;
 
       if ASnap.OrbitPhase = opEclipse then
-        WingOpacity := 175
+        WingOpacity := 180
       else
         WingOpacity := 255;
 
-      // Left & Right solar wings attached to truss edges
+      // Top & Bottom solar wings
       TAssetSprites.BlitBitmap(
         ADestDC, FSprites.SolarWingSprite,
-        ModRect.Left - WingW + 2, CenterY - (WingH shr 1), WingW, WingH, WingOpacity
+        CenterX - (WingW shr 1), ModRect.Top - WingH + 3, WingW, WingH, WingOpacity
       );
       TAssetSprites.BlitBitmap(
         ADestDC, FSprites.SolarWingSprite,
-        ModRect.Right - 2, CenterY - (WingH shr 1), WingW, WingH, WingOpacity
+        CenterX - (WingW shr 1), ModRect.Bottom - 3, WingW, WingH, WingOpacity
       );
     end;
 
-    // 2. ATCS heat-rejection radiator fins
+    // 2. Vertical ATCS heat-rejection radiator fins (top & bottom of ATCS)
     if M.ModuleType = mtATCS then
     begin
       if M.IsFolded then
@@ -960,16 +1039,16 @@ begin
       else
         FoldScale := 1.0;
 
-      WingW := Max(6, Round(ModW * 0.95 * FoldScale));
-      WingH := Max(4, Round(ModW * 0.34));
+      WingW := Max(6, Round(ModW * 0.36));
+      WingH := Max(8, Round(ModW * 1.25 * FoldScale));
 
       TAssetSprites.BlitBitmap(
         ADestDC, FSprites.RadiatorWingSprite,
-        ModRect.Left - WingW + 2, CenterY - (WingH shr 1), WingW, WingH, 245
+        CenterX - (WingW shr 1), ModRect.Top - WingH + 3, WingW, WingH, 245
       );
       TAssetSprites.BlitBitmap(
         ADestDC, FSprites.RadiatorWingSprite,
-        ModRect.Right - 2, CenterY - (WingH shr 1), WingW, WingH, 245
+        CenterX - (WingW shr 1), ModRect.Bottom - 3, WingW, WingH, 245
       );
     end;
 
@@ -983,7 +1062,7 @@ begin
       TAssetSprites.BlitBitmap(
         ADestDC,
         FSprites.ThrusterPlumeSprite,
-        ModRect.Right - 4,
+        ModRect.Left - PlumeW + 4,
         CenterY - (PlumeH shr 1),
         PlumeW,
         PlumeH,
@@ -998,7 +1077,7 @@ var
   I, ModW, ModH, CenterX, BarW, IconSz: Integer;
   M: TModuleStateRec;
   ModRect, WorldBox: TRectF;
-  ScrRect: TRect;
+  ScrRect, SelBox: TRect;
   TintR, TintG, TintB, TintA, ModAlpha: Byte;
   PulseOn: Boolean;
   HalfTile: Single;
@@ -1015,7 +1094,6 @@ begin
   begin
     M := ASnap.Modules[I];
 
-    // Fast world-space frustum culling
     WorldBox.Left   := M.GridX * WORLD_TILE_SIZE - HalfTile;
     WorldBox.Top    := M.GridY * WORLD_TILE_SIZE - HalfTile;
     WorldBox.Right  := M.GridX * WORLD_TILE_SIZE + HalfTile;
@@ -1041,7 +1119,6 @@ begin
     if (ModW < 4) or (ModH < 4) then
       Continue;
 
-    // Slightly dim unpowered modules in schematic mode
     if (not M.PowerEnabled) and (FOverlayMode = omSchematic) then
       ModAlpha := 175
     else
@@ -1058,7 +1135,7 @@ begin
         FillAlphaRect(ADestDC, ScrRect.Left + 2, ScrRect.Top + 2, ModW - 4, ModH - 4, TintR, TintG, TintB, TintA);
     end;
 
-    // 3. Alert, Hover, and Selection frames
+    // 3. Alert, Hover, and Blueprint Corner Selection Brackets
     if M.HasCritical and PulseOn then
       StrokeRectGDI(ADestDC, ScrRect, FPenCritical)
     else if M.HasWarning and PulseOn then
@@ -1069,11 +1146,18 @@ begin
 
     if M.UID = FSelectedModuleUID then
     begin
-      StrokeRectGDI(
-        ADestDC,
-        Classes.Rect(ScrRect.Left - 2, ScrRect.Top - 2, ScrRect.Right + 2, ScrRect.Bottom + 2),
-        FPenSelect
-      );
+      SelBox := Classes.Rect(ScrRect.Left - 5, ScrRect.Top - 5, ScrRect.Right + 5, ScrRect.Bottom + 5);
+      DrawCornerBrackets(ADestDC, SelBox, Max(10, ModW div 4), FPenSelect);
+      if FCamera.Zoom >= LABEL_MIN_ZOOM then
+        DrawCalloutPill(
+          ADestDC,
+          SelBox.Right + 32,
+          SelBox.Top,
+          BADGE_SELECTED,
+          14, 180, 210, 235,
+          FPenSelect,
+          MakeColorRef(8, 22, 32)
+        );
     end;
 
     // 4. Compact structural integrity bar along bottom edge when zoomed in
@@ -1098,7 +1182,7 @@ begin
       );
     end;
 
-    // 5. Status badge icons in top-right / top-left corners
+    // 5. Status badge icons
     IconSz := ClampByte(Round(18.0 * FCamera.Zoom));
     if IconSz >= 10 then
     begin
@@ -1113,19 +1197,55 @@ begin
         FSprites.DrawIcon(ADestDC, siLeak, ScrRect.Left + (IconSz shr 1) + 2, ScrRect.Top + (IconSz shr 1) + 2, IconSz);
     end;
 
-    // 6. Module code & live overlay metric text
+    // 6. Floating module code pill, alert callout & live overlay metric
     if FShowModuleLabels and (FCamera.Zoom >= LABEL_MIN_ZOOM) then
     begin
       CenterX := (ScrRect.Left + ScrRect.Right) shr 1;
       LabelStr := ShortString(ModuleTypeToCode(M.ModuleType));
-      DrawCenteredText(
+
+      DrawCalloutPill(
         ADestDC,
         CenterX,
-        ScrRect.Top + 4,
+        ScrRect.Top - 20,
         LabelStr,
-        FFontLabel,
-        MakeColorRef(228, 240, 252)
+        14, 24, 38, 220,
+        FPenBarBorder,
+        MakeColorRef(218, 236, 252)
       );
+
+      if M.HasCritical then
+        DrawCalloutPill(
+          ADestDC,
+          CenterX,
+          ScrRect.Top - 40,
+          BADGE_CRIT,
+          104, 20, 24, 235,
+          FPenCritical,
+          MakeColorRef(255, 226, 226)
+        )
+      else if M.HasWarning then
+      begin
+        if M.TemperatureC > DEF_CABIN_TEMP_MAX_C then
+          DrawCalloutPill(
+            ADestDC,
+            CenterX,
+            ScrRect.Top - 40,
+            BADGE_TEMP_WARN,
+            96, 46, 16, 235,
+            FPenWarning,
+            MakeColorRef(255, 224, 152)
+          )
+        else
+          DrawCalloutPill(
+            ADestDC,
+            CenterX,
+            ScrRect.Top - 40,
+            BADGE_WARN,
+            88, 56, 14, 230,
+            FPenWarning,
+            MakeColorRef(255, 228, 158)
+          );
+      end;
 
       if FCamera.Zoom >= DETAIL_BAR_MIN_ZOOM then
       begin
@@ -1237,7 +1357,6 @@ begin
   if (AWidth <= 0) or (AHeight <= 0) then
     Exit;
 
-  // Subtle amber-violet radiation interference tint across viewport
   FillAlphaRect(ADestDC, 0, 0, AWidth, AHeight, 180, 120, 40, 18);
 
   OldPen := SelectObject(ADestDC, FPenNoise);
@@ -1272,13 +1391,11 @@ begin
   if not FSprites.IsInitialized then
     FSprites.Initialize;
 
-  // Tier 1..3 cached backdrop + grid + static corridors -> BackBuffer
   if not FLayerCache.PrepareFrame(AWidth, AHeight, ASnap, FCamera, FShowGrid) then
     Exit;
 
   BackDC := FLayerCache.BackBufferDC;
 
-  // Tier 4 dynamic scene composition
   RenderPlacementGhost(BackDC);
   RenderAppendages(BackDC, ASnap);
   RenderModules(BackDC, ASnap);
@@ -1288,7 +1405,6 @@ begin
   if ASnap.TelemetryNoiseActive then
     RenderTelemetryNoise(BackDC, AWidth, AHeight);
 
-  // Present final composited frame in one flicker-free BitBlt
   FLayerCache.Present(ATargetDC, 0, 0);
 end;
 

@@ -107,6 +107,13 @@ type
     acUIToggle
   );
 
+  // Anti-tamper verification state for configs & save slots
+  TIntegrityState = (
+    isOfficial,
+    isModdedConfig,
+    isTamperedSave
+  );
+
   // Thread-safe UI -> Simulation commands
   TSimCommandType = (
     cmdNone,
@@ -131,7 +138,7 @@ type
   );
 
   // ===========================================================================
-  // Lightweight Geometry Primitives (Win32 Single-Precision SIMD Friendly)
+  // Lightweight Geometry Primitives (Single-Precision SIMD Friendly)
   // ===========================================================================
 
   TVec2f = record
@@ -243,14 +250,19 @@ type
     BatteryChargeEfficiency: Double;
     BatteryDegradationSocThreshold: Double;
     BatteryOverheatThresholdC: Double;
+    BatteryOverheatDeratingMultiplier: Double;
     SolarFoldedPowerMultiplier: Double;
     SolarEfficiencyWarningThreshold: Double;
+    BlackoutFatalGraceSec: Double;
     // Thermal ATCS
     ElectricToHeatRatio: Double;
     CabinAirHeatCapacity: Double;
     CabinTempNominalMinC: Double;
     CabinTempNominalMaxC: Double;
     CabinTempInitialC: Double;
+    CabinTempFatalMinC: Double;
+    CabinTempFatalMaxC: Double;
+    CabinTempFatalGraceSec: Double;
     CoolantTempMaxC: Double;
     PumpThrottleMin: Double;
     PumpThrottleMax: Double;
@@ -264,6 +276,7 @@ type
     CO2WarningPpm: Double;
     CO2PenaltyPpm: Double;
     CO2FatalPpm: Double;
+    CO2FatalGraceSec: Double;
     CO2InitialPpm: Double;
     WaterElectrolysisLPerKgO2: Double;
     HabCO2ScrubRateKgDay: Double;
@@ -293,6 +306,12 @@ type
     RepairRateInternalPctHr: Double;
     RepairRateEVAPctHr: Double;
     RepairSparePartsKgPerPct: Double;
+    // Research
+    SciLabUnmannedPctDay: Double;
+    SciLabMannedPctDay: Double;
+    BioLabUnmannedPctDay: Double;
+    BioLabMannedPctDay: Double;
+    DebrisBurnPauseHours: Double;
     // Daily Degradation
     SolarDegradNormalPct: Double;
     SolarDegradStormUnfoldedPct: Double;
@@ -304,6 +323,8 @@ type
     CargoStandardCapacityKg: Double;
     CargoEmergencyCapacityKg: Double;
     CargoEmergencyDelayDays: Integer;
+    CargoRescheduleMinDays: Integer;
+    CargoRescheduleMaxDays: Integer;
     CargoEmergencyScorePenalty: Integer;
     DefaultCargoManifest: TCargoManifest;
   end;
@@ -314,8 +335,11 @@ type
     DisplayName: string[48];
     Category: string[32];
     IsStarter: Boolean;
+    MaxCount: Integer;
+    BuildSparePartsKg: Double;
     Pressurized: Boolean;
     EVARepairOnly: Boolean;
+    ExternalRadiatorEVAOnly: Boolean;
     DryMassTon: Double;
     CabinVolumeM3: Double;
     PowerStandbyKw: Double;
@@ -333,13 +357,22 @@ type
     CapHydrazineKg: Double;
     CapSparePartsKg: Double;
     MaxCrewSlots: Integer;
+    EmergencyShelterSlots: Integer;
     HasRadiationShelter: Boolean;
     HasMainThrusters: Boolean;
     HasEVAAirlock: Boolean;
     CanFold: Boolean;
+    FoldedPowerMultiplier: Double;
+    FoldedRadiatorMultiplier: Double;
     AdjustablePumpSpeed: Boolean;
     ModuleDockingPorts: Integer;
     CargoDockingPorts: Integer;
+    ResearchRateUnmannedPctDay: Double;
+    ResearchRateCrewedPctDay: Double;
+    ActiveWaterConsumeLDay: Double;
+    ActiveO2ProduceKgDay: Double;
+    ActiveCO2ScrubKgDay: Double;
+    StandbyO2BoiloffKgDay: Double;
   end;
 
   TModuleCatalogArray = array[TModuleType] of TModuleCatalogEntry;
@@ -349,6 +382,7 @@ type
     Code: string[24];
     DisplayName: string[48];
     InitialAltitudeKm: Double;
+    GracePeriodDays: Integer;
     GlobalCooldownHours: Double;
     MaxConcurrentEvents: Integer;
     EventMultipliers: array[TEventType] of Double;
@@ -360,8 +394,15 @@ type
     GlobalCooldownHours: Double;
     EvaluationIntervalHours: Double;
     WeeklyEscalationRelPct: Double;
+    MaxEscalationMultiplier: Double;
     DroughtThresholdDays: Integer;
     DroughtBonusPctPerDay: Double;
+    DroughtMaxBonusPct: Double;
+    BlockEVAImpactDuringSolarStorm: Boolean;
+    SevereLeakKpaHr: Double;
+    SevereLeakO2LossKgHr: Double;
+    SevereLeakRepairHours: Double;
+    SevereLeakSparePartsKg: Double;
     BaseDailyProb: array[TEventType] of Double;
     CooldownDays: array[TEventType] of Double;
     Scenarios: array[TOrbitScenarioType] of TOrbitScenarioConfig;
@@ -469,14 +510,20 @@ type
   end;
 
 // =============================================================================
-// Fast Identifier Conversion Helpers
+// Fast & Safe Identifier Conversion Helpers
 // =============================================================================
 function ModuleTypeToCode(AModuleType: TModuleType): string; inline;
+function TryCodeToModuleType(const ACode: string; out AModuleType: TModuleType): Boolean;
 function CodeToModuleType(const ACode: string): TModuleType;
+
 function EventTypeToCode(AEventType: TEventType): string; inline;
+function TryCodeToEventType(const ACode: string; out AEventType: TEventType): Boolean;
 function CodeToEventType(const ACode: string): TEventType;
+
 function ScenarioTypeToCode(AScenario: TOrbitScenarioType): string; inline;
+function TryCodeToScenarioType(const ACode: string; out AScenario: TOrbitScenarioType): Boolean;
 function CodeToScenarioType(const ACode: string): TOrbitScenarioType;
+
 function Vec2f(AX, AY: Single): TVec2f; inline;
 function RectF(ALeft, ATop, ARight, ABottom: Single): TRectF; inline;
 function PointInRectF(const APt: TVec2f; const ARect: TRectF): Boolean; inline;
@@ -515,7 +562,7 @@ begin
   Result := MODULE_TYPE_CODES[AModuleType];
 end;
 
-function CodeToModuleType(const ACode: string): TModuleType;
+function TryCodeToModuleType(const ACode: string; out AModuleType: TModuleType): Boolean;
 var
   mt: TModuleType;
   UpperCode: string;
@@ -523,8 +570,17 @@ begin
   UpperCode := UpperCase(Trim(ACode));
   for mt := Low(TModuleType) to High(TModuleType) do
     if MODULE_TYPE_CODES[mt] = UpperCode then
-      Exit(mt);
-  Result := mtCore;
+    begin
+      AModuleType := mt;
+      Exit(True);
+    end;
+  AModuleType := mtCore;
+  Result := False;
+end;
+
+function CodeToModuleType(const ACode: string): TModuleType;
+begin
+  TryCodeToModuleType(ACode, Result);
 end;
 
 function EventTypeToCode(AEventType: TEventType): string;
@@ -532,7 +588,7 @@ begin
   Result := EVENT_TYPE_CODES[AEventType];
 end;
 
-function CodeToEventType(const ACode: string): TEventType;
+function TryCodeToEventType(const ACode: string; out AEventType: TEventType): Boolean;
 var
   et: TEventType;
   UpperCode: string;
@@ -540,8 +596,17 @@ begin
   UpperCode := UpperCase(Trim(ACode));
   for et := Low(TEventType) to High(TEventType) do
     if EVENT_TYPE_CODES[et] = UpperCode then
-      Exit(et);
-  Result := etSolarStorm;
+    begin
+      AEventType := et;
+      Exit(True);
+    end;
+  AEventType := etSolarStorm;
+  Result := False;
+end;
+
+function CodeToEventType(const ACode: string): TEventType;
+begin
+  TryCodeToEventType(ACode, Result);
 end;
 
 function ScenarioTypeToCode(AScenario: TOrbitScenarioType): string;
@@ -549,7 +614,7 @@ begin
   Result := SCENARIO_TYPE_CODES[AScenario];
 end;
 
-function CodeToScenarioType(const ACode: string): TOrbitScenarioType;
+function TryCodeToScenarioType(const ACode: string; out AScenario: TOrbitScenarioType): Boolean;
 var
   sc: TOrbitScenarioType;
   UpperCode: string;
@@ -557,8 +622,17 @@ begin
   UpperCode := UpperCase(Trim(ACode));
   for sc := Low(TOrbitScenarioType) to High(TOrbitScenarioType) do
     if SCENARIO_TYPE_CODES[sc] = UpperCode then
-      Exit(sc);
-  Result := osNominal;
+    begin
+      AScenario := sc;
+      Exit(True);
+    end;
+  AScenario := osNominal;
+  Result := False;
+end;
+
+function CodeToScenarioType(const ACode: string): TOrbitScenarioType;
+begin
+  TryCodeToScenarioType(ACode, Result);
 end;
 
 function Vec2f(AX, AY: Single): TVec2f;
@@ -582,4 +656,3 @@ begin
 end;
 
 end.
-

@@ -23,6 +23,7 @@ type
     BatterySocPct: Double;
     MaxDischargePowerKw: Double;
     IsBlackout: Boolean;
+    FatalBlackoutTriggered: Boolean;
     IsBrownout: Boolean;
     ShedModuleCount: Integer;
     SolarEfficiencyLow: Boolean;
@@ -32,13 +33,14 @@ type
   { TSysPowerEPS
     Electrical Power Subsystem (EPS) physics solver for HELIOS-IV.
     Computes solar array output, battery charge/discharge dynamics, thermal
-    throttling (>45 C), deep-discharge wear (<30% SoC), priority load shedding,
-    and per-module electrical-to-thermal heat generation (100% load + 10% charge loss). }
+    throttling (>45 C), deep-discharge wear (<30% SoC), hysteresis-safe
+    priority load shedding, and per-module electrical-to-thermal heat generation. }
   TSysPowerEPS = class
   private
     FBlackoutSec: Double;
     FLastResult: TPowerStepResult;
 
+    function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
     function GetShedRank(
       AModType: TModuleType;
       APriority: TAutoShedPriority
@@ -47,6 +49,7 @@ type
     procedure TryRestoreShedModules(
       AStation: TStationModel;
       ASolarGenKw: Double;
+      ATotalSupplyCapKw: Double;
       ASocPct: Double;
       AAutoShed: TAutoShedPriority
     );
@@ -87,9 +90,10 @@ implementation
 const
   INV_SECONDS_PER_HOUR      = 1.0 / SECONDS_PER_HOUR;
   INV_SECONDS_PER_DAY       = 1.0 / SECONDS_PER_DAY;
-  BATTERY_NOMINAL_C_RATE    = 1.0;   // 1C max discharge (22 kWh -> 22 kW nominal; 0.2x when overheated)
+  BATTERY_NOMINAL_C_RATE    = 1.0;   // 1C max discharge (22 kWh -> 22 kW nominal)
   PROACTIVE_SHED_SOC_PCT    = 15.0;  // Auto-shed non-essential loads below 15% SoC during net drain
   SHED_RECOVERY_SOC_PCT     = 25.0;  // Hysteresis threshold to restore auto-shed loads
+  SHED_RECOVERY_MARGIN_KW   = 0.15;  // Supply headroom margin to prevent brownout thrashing
   BATTERY_DEEP_WEAR_PER_DAY = 0.015; // 1.5% max capacity loss per sim-day while discharging < 30% SoC
 
 { TSysPowerEPS }
@@ -98,6 +102,18 @@ constructor TSysPowerEPS.Create;
 begin
   inherited Create;
   Reset;
+end;
+
+function TSysPowerEPS.SafeClampD(AVal, AMin, AMax, ADefault: Double): Double;
+begin
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
+    Result := AMin
+  else if AVal > AMax then
+    Result := AMax
+  else
+    Result := AVal;
 end;
 
 procedure TSysPowerEPS.Reset;
@@ -166,13 +182,14 @@ end;
 procedure TSysPowerEPS.TryRestoreShedModules(
   AStation: TStationModel;
   ASolarGenKw: Double;
+  ATotalSupplyCapKw: Double;
   ASocPct: Double;
   AAutoShed: TAutoShedPriority
 );
 var
   I, BestIdx, BestRank, Rank: Integer;
   ModEnt: TModuleEntity;
-  CurrentLoadKw, ModLoadKw: Double;
+  CurrentLoadKw, ModLoadKw, NewTotalLoadKw: Double;
 begin
   // Only restore shed loads if solar is generating or battery SoC cleared hysteresis
   if (ASocPct < SHED_RECOVERY_SOC_PCT) and (ASolarGenKw <= 0.1) then
@@ -205,10 +222,12 @@ begin
     ModEnt := AStation.Modules[BestIdx];
     ModEnt.SetPowerShed(False);
     ModLoadKw := ModEnt.CalcRequestedPowerKw;
+    NewTotalLoadKw := CurrentLoadKw + ModLoadKw;
 
-    // Keep restored if battery SoC is healthy or solar covers the added load
-    if (ASocPct >= SHED_RECOVERY_SOC_PCT) or ((CurrentLoadKw + ModLoadKw) <= ASolarGenKw) then
-      CurrentLoadKw := CurrentLoadKw + ModLoadKw
+    // Require total supply headroom (solar + throttled battery) to avoid brownout thrashing
+    if (NewTotalLoadKw <= (ATotalSupplyCapKw - SHED_RECOVERY_MARGIN_KW)) and
+       ((ASocPct >= SHED_RECOVERY_SOC_PCT) or (NewTotalLoadKw <= ASolarGenKw)) then
+      CurrentLoadKw := NewTotalLoadKw
     else
     begin
       ModEnt.SetPowerShed(True);
@@ -302,7 +321,7 @@ var
   I, ModCount: Integer;
   ModEnt: TModuleEntity;
   St: PModuleStateRec;
-  DtHours, DayFrac: Double;
+  DtHours, DayFrac, BlackoutGraceSec: Double;
   TotalSolarKw, TotalLoadKw, NetKw: Double;
   TotalBattCharge, TotalBattMax, SocPct: Double;
   TotalMaxDischargeKw, TotalFreeCapKwh: Double;
@@ -315,11 +334,12 @@ var
   AnyThrottled, AnyLowSolarEff, HasAvailableSupply: Boolean;
 begin
   FillChar(AResult, SizeOf(AResult), 0);
-  if (AStation = nil) or (AStation.ModuleCount <= 0) or (ADtSec <= 0.0) then
+  if (AStation = nil) or (AStation.ModuleCount <= 0) or
+     IsNan(ADtSec) or IsInfinite(ADtSec) or (ADtSec <= 0.0) then
     Exit;
 
-  DtHours := ADtSec * INV_SECONDS_PER_HOUR;
-  DayFrac := ADtSec * INV_SECONDS_PER_DAY;
+  DtHours  := ADtSec * INV_SECONDS_PER_HOUR;
+  DayFrac  := ADtSec * INV_SECONDS_PER_DAY;
   ModCount := AStation.ModuleCount;
 
   // 1. Apply daily solar array cell degradation (accelerated during Solar Storms)
@@ -371,12 +391,18 @@ begin
   end;
 
   if TotalBattMax > 1e-6 then
-    SocPct := (TotalBattCharge / TotalBattMax) * 100.0
+    SocPct := SafeClampD((TotalBattCharge / TotalBattMax) * 100.0, 0.0, 100.0, 0.0)
   else
     SocPct := 0.0;
 
   // 3. Attempt hysteresis recovery for previously auto-shed modules
-  TryRestoreShedModules(AStation, TotalSolarKw, SocPct, AAutoShed);
+  TryRestoreShedModules(
+    AStation,
+    TotalSolarKw,
+    TotalSolarKw + TotalMaxDischargeKw,
+    SocPct,
+    AAutoShed
+  );
 
   // 4. Evaluate demand and apply proactive or forced load shedding
   TotalLoadKw := CalcTotalRequestedLoadKw(AStation);
@@ -402,9 +428,7 @@ begin
 
   // 5. Resolve energy balance: Charge on surplus, Discharge on deficit
   NetKw := TotalSolarKw - TotalLoadKw;
-  ChargeEff := ABalancing.BatteryChargeEfficiency;
-  if (ChargeEff <= 0.1) or (ChargeEff > 1.0) then
-    ChargeEff := 0.90;
+  ChargeEff := SafeClampD(ABalancing.BatteryChargeEfficiency, 0.50, 0.99, DEF_BATT_CHARGE_EFF);
 
   if NetKw > 0.0 then
   begin
@@ -512,18 +536,27 @@ begin
   end;
 
   if TotalBattMax > 1e-6 then
-    SocPct := (TotalBattCharge / TotalBattMax) * 100.0
+    SocPct := SafeClampD((TotalBattCharge / TotalBattMax) * 100.0, 0.0, 100.0, 0.0)
   else
     SocPct := 0.0;
 
   // 7. Determine total station blackout condition (zero usable power + zero battery)
   HasAvailableSupply := (TotalSolarKw > 0.05) or (TotalBattCharge > 0.01);
-  AResult.IsBlackout := (not HasAvailableSupply) and (TotalLoadKw <= 0.05);
+  AResult.IsBlackout := not HasAvailableSupply;
 
   if AResult.IsBlackout then
     FBlackoutSec := FBlackoutSec + ADtSec
   else
-    FBlackoutSec := 0.0;
+    // Gradual recovery prevents 1-tick solar flicker from resetting the blackout timer
+    FBlackoutSec := Max(0.0, FBlackoutSec - ADtSec * 2.0);
+
+  BlackoutGraceSec := SafeClampD(
+    ABalancing.BlackoutFatalGraceSec,
+    300.0,
+    7200.0,
+    DEF_BLACKOUT_FATAL_GRACE_SEC
+  );
+  AResult.FatalBlackoutTriggered := (FBlackoutSec >= BlackoutGraceSec);
 
   // 8. Populate summary output
   AResult.TotalPowerGenKw         := TotalSolarKw;
@@ -540,4 +573,3 @@ begin
 end;
 
 end.
-

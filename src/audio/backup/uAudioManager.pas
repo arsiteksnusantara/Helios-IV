@@ -7,110 +7,114 @@ interface
 uses
   Windows,
   SysUtils,
+  Math,
   SyncObjs,
-  uConstants,
-  uTypes,
-  bass;
+  BASS;
 
 type
+  TAudioClipId = (
+    acUIClick,
+    acUIToggle,
+    acAirlockSeal,
+    acThrusterBurn,
+    acAlarmWarning,
+    acAlarmCritical
+  );
+
   { TAudioManager
-    Thread-safe, low-latency multi-channel audio manager backed by BASS 2.4 (Win32).
-    Gracefully degrades to silent mode if bass.dll or an audio output device is
-    unavailable. Supports looped ambient streaming, polyphonic RAM-cached SFX,
-    per-clip cooldown debouncing, and smooth ambient ducking during alarms. }
+    Thread-safe, zero-allocation runtime audio engine for HELIOS-IV built on
+    official BASS 2.4 static bindings. Loads optional WAV/OGG overrides from
+    assets/sounds/ using BASS_UNICODE, or synthesizes crisp 16-bit PCM fallback
+    cues once at startup. Enforces per-clip debounce cooldowns on hot paths. }
   TAudioManager = class
   private
     FLock: TCriticalSection;
     FInitialized: Boolean;
-    FAudioEnabled: Boolean;
-    FSimPaused: Boolean;
-    FAudioDir: string;
+    FBassOwned: Boolean;
+    FSoundsDir: string;
 
+    FSamples: array[TAudioClipId] of HSAMPLE;
+    FLastPlayTick: array[TAudioClipId] of QWord;
+    FCooldownMs: array[TAudioClipId] of QWord;
+    FClipGain: array[TAudioClipId] of Single;
+
+    FAmbientStream: HSTREAM;
+    FAmbientSample: HSAMPLE;
+    FAmbientChannel: HCHANNEL;
+
+    FMuted: Boolean;
+    FSimPaused: Boolean;
     FMasterVolume: Single;
     FAmbientVolume: Single;
     FSFXVolume: Single;
-    FEnableAlarmDucking: Boolean;
-    FAlarmCooldownMs: Cardinal;
-
-    FAmbientStream: HSTREAM;
-    FSamples: array[TAudioClipId] of HSAMPLE;
-    FLastPlayTick: array[TAudioClipId] of QWord;
-    FClipCooldownMs: array[TAudioClipId] of Cardinal;
-
-    FIsDucked: Boolean;
-    FDuckUntilTick: QWord;
-    FLastError: string;
 
     function Clamp01(AValue: Single): Single; inline;
-    function GetClipFileName(AClip: TAudioClipId): string;
-    function IsUIClip(AClip: TAudioClipId): Boolean; inline;
-    function IsAlarmClip(AClip: TAudioClipId): Boolean; inline;
-    function CalcEffectiveAmbientVolume: Single; inline;
-    function CalcEffectiveSFXVolume(AScale: Single): Single; inline;
+    function EffectiveAmbientVolume: Single; inline;
+    function EffectiveSFXVolume(AClip: TAudioClipId): Single; inline;
 
-    procedure ConfigureDefaultCooldowns;
-    procedure PreloadAudioAssets;
-    procedure UnloadAudioAssets;
-    procedure ApplyAmbientVolumeSlide(ADurationMs: DWORD);
-    procedure TriggerAmbientDucking(ANowTick: QWord);
+    function TryLoadSampleFile(
+      const ABaseName: string;
+      AMaxVoices: DWORD;
+      AFlags: DWORD
+    ): HSAMPLE;
+    function TryLoadAmbientStream(const ABaseName: string): HSTREAM;
+
+    function CreatePCM16Sample(
+      const AData: array of SmallInt;
+      ASampleCount: Integer;
+      AMaxVoices: DWORD;
+      AFlags: DWORD
+    ): HSAMPLE;
+    function BakeFallbackSFX(AClip: TAudioClipId): HSAMPLE;
+    function BakeFallbackAmbient: HSAMPLE;
+
+    procedure UpdateAmbientGain(ASlideMs: DWORD);
+    procedure FreeHandlesInternal;
   public
     constructor Create;
     destructor Destroy; override;
 
-    // Loads bass.dll, initializes the Win32 audio device, and preloads WAV assets.
-    function Initialize(
-      AWindowHandle: HWND;
-      const AAudioDir: string;
-      const ASettings: TAppSettings;
-      const ADllPath: string = ''
-    ): Boolean;
+    // Initializes BASS 2.4 output device and preloads/synthesizes all clips.
+    function Initialize(const ASoundsDir: string = ''; AWindowHandle: HWND = 0): Boolean;
 
-    // Releases all BASS streams, samples, and device resources safely.
+    // Stops playback and frees all BASS handles safely.
     procedure Shutdown;
 
-    // Synchronizes volume, mute, ducking, and cooldown settings at runtime.
-    procedure ApplySettings(const ASettings: TAppSettings);
+    // Thread-safe, debounced, zero-allocation SFX trigger.
+    procedure PlaySFX(AClip: TAudioClipId);
 
-    // Controls looped station ambient background stream.
-    procedure StartAmbient;
-    procedure StopAmbient;
-
-    // Plays a preloaded WAV SFX with debounce filtering and polyphony limits.
-    procedure PlaySFX(AClip: TAudioClipId; AVolumeScale: Single = 1.0);
-    procedure StopSFX(AClip: TAudioClipId);
-    procedure StopAllSimulationSFX;
-
-    // Adjusts playback state when simulation is paused or resumed.
+    // Smoothly ducks ambient station hum when simulation is paused.
     procedure SetSimulationPaused(APaused: Boolean);
 
-    // Master/bus controls.
-    procedure SetEnabled(AEnabled: Boolean);
+    // Volume & mute controls.
+    procedure SetMuted(AMuted: Boolean);
     procedure SetMasterVolume(AVolume: Single);
     procedure SetAmbientVolume(AVolume: Single);
     procedure SetSFXVolume(AVolume: Single);
+    procedure SetVolumes(AMaster, AAmbient, ASFX: Single);
 
-    // Call periodically (e.g., UI refresh timer) to restore ducked ambient volume.
-    procedure Update;
-
-    property IsInitialized: Boolean read FInitialized;
-    property AudioEnabled: Boolean read FAudioEnabled write SetEnabled;
+    property Initialized: Boolean read FInitialized;
+    property Muted: Boolean read FMuted write SetMuted;
     property MasterVolume: Single read FMasterVolume write SetMasterVolume;
     property AmbientVolume: Single read FAmbientVolume write SetAmbientVolume;
     property SFXVolume: Single read FSFXVolume write SetSFXVolume;
-    property LastError: string read FLastError;
   end;
 
 implementation
 
 const
-  DUCK_HOLD_DURATION_MS     = 1800; // Keep ambient ducked for 1.8s after alarm trigger
-  DUCK_ATTACK_SLIDE_MS      = 120;  // Fast fade-down when alarm sounds
-  DUCK_RELEASE_SLIDE_MS     = 600;  // Smooth recovery after alarm finishes
-  PAUSE_AMBIENT_FACTOR      = 0.50; // Dim ambient loop while simulation is paused
-  COOLDOWN_UI_CLICK_MS      = 45;
-  COOLDOWN_UI_TOGGLE_MS     = 60;
-  COOLDOWN_AIRLOCK_MS       = 250;
-  COOLDOWN_THRUSTER_MS      = 800;
+  AUDIO_SAMPLE_RATE     = 44100;
+  AMBIENT_PAUSE_DUCK    = 0.35;
+  TWO_PI                = 2.0 * Pi;
+
+  CLIP_FILE_NAMES: array[TAudioClipId] of string = (
+    'ui_click',
+    'ui_toggle',
+    'airlock_seal',
+    'thruster_burn',
+    'alarm_warning',
+    'alarm_critical'
+  );
 
 { TAudioManager }
 
@@ -118,25 +122,38 @@ constructor TAudioManager.Create;
 begin
   inherited Create;
   FLock := TCriticalSection.Create;
-  FInitialized := False;
-  FAudioEnabled := True;
-  FSimPaused := False;
-  FAudioDir := '';
 
-  FMasterVolume := 0.85;
-  FAmbientVolume := 0.45;
-  FSFXVolume := 0.90;
-  FEnableAlarmDucking := True;
-  FAlarmCooldownMs := AUDIO_ALARM_COOLDOWN_MS;
+  FInitialized    := False;
+  FBassOwned      := False;
+  FSoundsDir      := '';
+  FAmbientStream  := 0;
+  FAmbientSample  := 0;
+  FAmbientChannel := 0;
 
-  FAmbientStream := 0;
+  FMuted         := False;
+  FSimPaused     := False;
+  FMasterVolume  := 0.85;
+  FAmbientVolume := 0.30;
+  FSFXVolume     := 0.80;
+
   FillChar(FSamples, SizeOf(FSamples), 0);
   FillChar(FLastPlayTick, SizeOf(FLastPlayTick), 0);
-  ConfigureDefaultCooldowns;
 
-  FIsDucked := False;
-  FDuckUntilTick := 0;
-  FLastError := '';
+  // Per-clip debounce cooldowns (ms) to prevent tick-rate audio flooding
+  FCooldownMs[acUIClick]       := 35;
+  FCooldownMs[acUIToggle]      := 45;
+  FCooldownMs[acAirlockSeal]   := 220;
+  FCooldownMs[acThrusterBurn]  := 850;
+  FCooldownMs[acAlarmWarning]  := 1500;
+  FCooldownMs[acAlarmCritical] := 1200;
+
+  // Balanced relative gain per clip
+  FClipGain[acUIClick]       := 0.55;
+  FClipGain[acUIToggle]      := 0.60;
+  FClipGain[acAirlockSeal]   := 0.78;
+  FClipGain[acThrusterBurn]  := 0.75;
+  FClipGain[acAlarmWarning]  := 0.85;
+  FClipGain[acAlarmCritical] := 0.95;
 end;
 
 destructor TAudioManager.Destroy;
@@ -156,208 +173,325 @@ begin
     Result := AValue;
 end;
 
-function TAudioManager.GetClipFileName(AClip: TAudioClipId): string;
+function TAudioManager.EffectiveAmbientVolume: Single;
 begin
-  case AClip of
-    acAmbientStation: Result := AUDIO_AMB_STATION;
-    acAlarmCritical:  Result := AUDIO_SFX_ALARM_CRIT;
-    acAlarmWarning:   Result := AUDIO_SFX_ALARM_WARN;
-    acAirlockSeal:    Result := AUDIO_SFX_AIRLOCK;
-    acThrusterBurn:   Result := AUDIO_SFX_THRUSTER;
-    acUIClick:        Result := AUDIO_SFX_UI_CLICK;
-    acUIToggle:       Result := AUDIO_SFX_UI_TOGGLE;
-  else
-    Result := '';
-  end;
-end;
-
-function TAudioManager.IsUIClip(AClip: TAudioClipId): Boolean;
-begin
-  // Airlock seal remains audible during pause since tactical bulkhead control is active
-  Result := AClip in [acUIClick, acUIToggle, acAirlockSeal];
-end;
-
-function TAudioManager.IsAlarmClip(AClip: TAudioClipId): Boolean;
-begin
-  Result := AClip in [acAlarmCritical, acAlarmWarning];
-end;
-
-function TAudioManager.CalcEffectiveAmbientVolume: Single;
-begin
-  if not FAudioEnabled then
+  if FMuted then
     Exit(0.0);
-
   Result := FMasterVolume * FAmbientVolume;
   if FSimPaused then
-    Result := Result * PAUSE_AMBIENT_FACTOR;
-  if FIsDucked and FEnableAlarmDucking then
-    Result := Result * AUDIO_DUCK_FACTOR;
-
-  Result := Clamp01(Result);
+    Result := Result * AMBIENT_PAUSE_DUCK;
 end;
 
-function TAudioManager.CalcEffectiveSFXVolume(AScale: Single): Single;
+function TAudioManager.EffectiveSFXVolume(AClip: TAudioClipId): Single;
 begin
-  if not FAudioEnabled then
+  if FMuted then
     Exit(0.0);
-
-  Result := Clamp01(FMasterVolume * FSFXVolume * AScale);
+  Result := Clamp01(FMasterVolume * FSFXVolume * FClipGain[AClip]);
 end;
 
-procedure TAudioManager.ConfigureDefaultCooldowns;
-begin
-  FClipCooldownMs[acAmbientStation] := 0;
-  FClipCooldownMs[acAlarmCritical]  := FAlarmCooldownMs;
-  FClipCooldownMs[acAlarmWarning]   := FAlarmCooldownMs;
-  FClipCooldownMs[acAirlockSeal]    := COOLDOWN_AIRLOCK_MS;
-  FClipCooldownMs[acThrusterBurn]   := COOLDOWN_THRUSTER_MS;
-  FClipCooldownMs[acUIClick]        := COOLDOWN_UI_CLICK_MS;
-  FClipCooldownMs[acUIToggle]       := COOLDOWN_UI_TOGGLE_MS;
-end;
-
-procedure TAudioManager.PreloadAudioAssets;
+function TAudioManager.TryLoadSampleFile(
+  const ABaseName: string;
+  AMaxVoices: DWORD;
+  AFlags: DWORD
+): HSAMPLE;
+const
+  EXTS: array[0..2] of string = ('.wav', '.ogg', '.mp3');
 var
-  Clip: TAudioClipId;
+  I: Integer;
   FullPath: string;
   WPath: UnicodeString;
 begin
-  // Load looped ambient stream from disk (keeps Win32 RAM footprint small)
-  FullPath := FAudioDir + GetClipFileName(acAmbientStation);
-  if FileExists(FullPath) then
-  begin
-    WPath := UnicodeString(FullPath);
-    FAmbientStream := BASS_StreamCreateFile(
-      False,
-      PWideChar(WPath),
-      0,
-      0,
-      BASS_SAMPLE_LOOP or BASS_UNICODE
-    );
-  end;
+  Result := 0;
+  if FSoundsDir = '' then
+    Exit;
 
-  // Load short SFX clips into RAM for zero-latency polyphonic playback
-  for Clip := Low(TAudioClipId) to High(TAudioClipId) do
+  for I := Low(EXTS) to High(EXTS) do
   begin
-    if Clip = acAmbientStation then
-      Continue;
-
-    FullPath := FAudioDir + GetClipFileName(Clip);
+    FullPath := FSoundsDir + ABaseName + EXTS[I];
     if FileExists(FullPath) then
     begin
-      WPath := UnicodeString(FullPath);
-      FSamples[Clip] := BASS_SampleLoad(
-        False,
-        PWideChar(WPath),
-        0,
-        0,
-        AUDIO_MAX_POLYPHONY,
-        BASS_SAMPLE_OVER_POS or BASS_UNICODE
-      );
+      WPath  := UTF8Decode(FullPath);
+      Result := BASS_SampleLoad(False, PWideChar(WPath), 0, 0, AMaxVoices, AFlags or BASS_UNICODE);
+      if Result <> 0 then
+        Exit;
     end;
   end;
 end;
 
-procedure TAudioManager.UnloadAudioAssets;
+function TAudioManager.TryLoadAmbientStream(const ABaseName: string): HSTREAM;
+const
+  EXTS: array[0..2] of string = ('.ogg', '.wav', '.mp3');
+var
+  I: Integer;
+  FullPath: string;
+  WPath: UnicodeString;
+begin
+  Result := 0;
+  if FSoundsDir = '' then
+    Exit;
+
+  for I := Low(EXTS) to High(EXTS) do
+  begin
+    FullPath := FSoundsDir + ABaseName + EXTS[I];
+    if FileExists(FullPath) then
+    begin
+      WPath  := UTF8Decode(FullPath);
+      Result := BASS_StreamCreateFile(False, PWideChar(WPath), 0, 0, BASS_SAMPLE_LOOP or BASS_UNICODE);
+      if Result <> 0 then
+        Exit;
+    end;
+  end;
+end;
+
+function TAudioManager.CreatePCM16Sample(
+  const AData: array of SmallInt;
+  ASampleCount: Integer;
+  AMaxVoices: DWORD;
+  AFlags: DWORD
+): HSAMPLE;
+var
+  ByteLen: DWORD;
+begin
+  Result := 0;
+  if ASampleCount <= 0 then
+    Exit;
+
+  ByteLen := DWORD(ASampleCount) * SizeOf(SmallInt);
+  Result  := BASS_SampleCreate(ByteLen, AUDIO_SAMPLE_RATE, 1, AMaxVoices, AFlags);
+  if Result = 0 then
+    Exit;
+
+  if not BASS_SampleSetData(Result, @AData[0]) then
+  begin
+    BASS_SampleFree(Result);
+    Result := 0;
+  end;
+end;
+
+function TAudioManager.BakeFallbackSFX(AClip: TAudioClipId): HSAMPLE;
+var
+  PCM: array of SmallInt;
+  SampleCount, I: Integer;
+  T, DurSec, Env, Sig, Freq, Noise: Double;
+  Rng: Cardinal;
+begin
+  case AClip of
+    acUIClick:       DurSec := 0.045;
+    acUIToggle:      DurSec := 0.075;
+    acAirlockSeal:   DurSec := 0.340;
+    acThrusterBurn:  DurSec := 0.620;
+    acAlarmWarning:  DurSec := 0.420;
+    acAlarmCritical: DurSec := 0.560;
+  else
+    DurSec := 0.060;
+  end;
+
+  SampleCount := Round(AUDIO_SAMPLE_RATE * DurSec);
+  SetLength(PCM, SampleCount);
+  Rng := $13579BDF xor Cardinal(Ord(AClip) * 2654435761);
+
+  for I := 0 to SampleCount - 1 do
+  begin
+    T := I / AUDIO_SAMPLE_RATE;
+
+    // Fast deterministic noise generator for pneumatic/thruster hiss
+    Rng   := Rng xor (Rng shl 13);
+    Rng   := Rng xor (Rng shr 17);
+    Rng   := Rng xor (Rng shl 5);
+    Noise := (Integer(Rng and $FFFF) / 32768.0) - 1.0;
+
+    case AClip of
+      acUIClick:
+        begin
+          Env := Exp(-T * 75.0);
+          Sig := (Sin(TWO_PI * 1350.0 * T) * 0.65 + Sin(TWO_PI * 2700.0 * T) * 0.35) * Env;
+        end;
+
+      acUIToggle:
+        begin
+          Env  := Exp(-T * 38.0);
+          Freq := 820.0 + (T / DurSec) * 440.0;
+          Sig  := Sin(TWO_PI * Freq * T) * Env * 0.85;
+        end;
+
+      acAirlockSeal:
+        begin
+          // Mechanical latch thump + filtered pneumatic pressure hiss
+          Env := Sin(Pi * (T / DurSec));
+          Sig := (Sin(TWO_PI * 115.0 * T) * Exp(-T * 14.0) * 0.70) +
+                 (Noise * Env * 0.32);
+        end;
+
+      acThrusterBurn:
+        begin
+          // Low-frequency hydrazine rumble + propellant plume noise
+          Env := Min(1.0, T / 0.06) * Min(1.0, (DurSec - T) / 0.14);
+          Sig := (Sin(TWO_PI * 68.0 * T) * 0.45 +
+                  Sin(TWO_PI * 112.0 * T) * 0.25 +
+                  Noise * 0.38) * Env;
+        end;
+
+      acAlarmWarning:
+        begin
+          // Dual-tone aerospace caution chime
+          if T < (DurSec * 0.45) then
+          begin
+            Env := Min(1.0, T / 0.01) * Exp(-T * 9.0);
+            Sig := Sin(TWO_PI * 780.0 * T) * Env * 0.85;
+          end
+          else if T > (DurSec * 0.52) then
+          begin
+            Env := Min(1.0, (T - DurSec * 0.52) / 0.01) * Exp(-(T - DurSec * 0.52) * 9.0);
+            Sig := Sin(TWO_PI * 620.0 * T) * Env * 0.85;
+          end
+          else
+            Sig := 0.0;
+        end;
+
+      acAlarmCritical:
+        begin
+          // Urgent triple-pulse klaxon
+          if (Frac(T * 5.4) < 0.62) then
+          begin
+            Freq := 960.0 + 180.0 * Sin(TWO_PI * 16.0 * T);
+            Env  := Min(1.0, T / 0.015) * Min(1.0, (DurSec - T) / 0.04);
+            Sig  := (Sin(TWO_PI * Freq * T) * 0.70 + Sin(TWO_PI * Freq * 2.0 * T) * 0.25) * Env;
+          end
+          else
+            Sig := 0.0;
+        end;
+    else
+      Sig := 0.0;
+    end;
+
+    PCM[I] := SmallInt(Round(EnsureRange(Sig, -1.0, 1.0) * 28000.0));
+  end;
+
+  Result := CreatePCM16Sample(PCM, SampleCount, 4, BASS_SAMPLE_OVER_POS);
+end;
+
+function TAudioManager.BakeFallbackAmbient: HSAMPLE;
+var
+  PCM: array of SmallInt;
+  SampleCount, I: Integer;
+  T, Sig: Double;
+begin
+  // Seamless 2.0s orbital cabin ventilation & inverter hum (integer harmonic cycles)
+  SampleCount := AUDIO_SAMPLE_RATE * 2;
+  SetLength(PCM, SampleCount);
+
+  for I := 0 to SampleCount - 1 do
+  begin
+    T := I / AUDIO_SAMPLE_RATE;
+    Sig := Sin(TWO_PI * 55.0 * T)  * 0.42 +
+           Sin(TWO_PI * 110.0 * T) * 0.24 +
+           Sin(TWO_PI * 165.0 * T) * 0.10 +
+           Sin(TWO_PI * 2.0 * T)   * 0.04 * Sin(TWO_PI * 82.0 * T);
+    PCM[I] := SmallInt(Round(EnsureRange(Sig, -1.0, 1.0) * 14000.0));
+  end;
+
+  Result := CreatePCM16Sample(PCM, SampleCount, 1, BASS_SAMPLE_LOOP);
+end;
+
+procedure TAudioManager.UpdateAmbientGain(ASlideMs: DWORD);
+var
+  TargetVol: Single;
+begin
+  if FAmbientChannel = 0 then
+    Exit;
+
+  TargetVol := EffectiveAmbientVolume;
+  if ASlideMs > 0 then
+    BASS_ChannelSlideAttribute(FAmbientChannel, BASS_ATTRIB_VOL, TargetVol, ASlideMs)
+  else
+    BASS_ChannelSetAttribute(FAmbientChannel, BASS_ATTRIB_VOL, TargetVol);
+end;
+
+procedure TAudioManager.FreeHandlesInternal;
 var
   Clip: TAudioClipId;
 begin
-  if not IsBASSLoaded then
+  if FAmbientChannel <> 0 then
   begin
-    FAmbientStream := 0;
-    FillChar(FSamples, SizeOf(FSamples), 0);
-    Exit;
+    BASS_ChannelStop(FAmbientChannel);
+    FAmbientChannel := 0;
   end;
 
   if FAmbientStream <> 0 then
   begin
-    BASS_ChannelStop(FAmbientStream);
     BASS_StreamFree(FAmbientStream);
     FAmbientStream := 0;
+  end;
+
+  if FAmbientSample <> 0 then
+  begin
+    BASS_SampleFree(FAmbientSample);
+    FAmbientSample := 0;
   end;
 
   for Clip := Low(TAudioClipId) to High(TAudioClipId) do
   begin
     if FSamples[Clip] <> 0 then
     begin
-      BASS_SampleStop(FSamples[Clip]);
       BASS_SampleFree(FSamples[Clip]);
       FSamples[Clip] := 0;
     end;
   end;
 end;
 
-procedure TAudioManager.ApplyAmbientVolumeSlide(ADurationMs: DWORD);
+function TAudioManager.Initialize(const ASoundsDir: string; AWindowHandle: HWND): Boolean;
 var
-  TargetVol: Single;
+  Clip: TAudioClipId;
+  ErrCode: LongInt;
 begin
-  if (not FInitialized) or (FAmbientStream = 0) then
-    Exit;
-
-  TargetVol := CalcEffectiveAmbientVolume;
-  if ADurationMs = 0 then
-    BASS_ChannelSetAttribute(FAmbientStream, BASS_ATTRIB_VOL, TargetVol)
-  else
-    BASS_ChannelSlideAttribute(FAmbientStream, BASS_ATTRIB_VOL, TargetVol, ADurationMs);
-end;
-
-procedure TAudioManager.TriggerAmbientDucking(ANowTick: QWord);
-begin
-  if (not FEnableAlarmDucking) or (FAmbientStream = 0) then
-    Exit;
-
-  FDuckUntilTick := ANowTick + DUCK_HOLD_DURATION_MS;
-  if not FIsDucked then
-  begin
-    FIsDucked := True;
-    ApplyAmbientVolumeSlide(DUCK_ATTACK_SLIDE_MS);
-  end;
-end;
-
-function TAudioManager.Initialize(
-  AWindowHandle: HWND;
-  const AAudioDir: string;
-  const ASettings: TAppSettings;
-  const ADllPath: string
-): Boolean;
-begin
-  Result := False;
   FLock.Acquire;
   try
-    Shutdown;
-    FLastError := '';
+    if FInitialized then
+      Exit(True);
 
-    FAudioDir := IncludeTrailingPathDelimiter(AAudioDir);
-    FAudioEnabled := ASettings.AudioEnabled;
-    FMasterVolume := Clamp01(ASettings.MasterVolume);
-    FAmbientVolume := Clamp01(ASettings.AmbientVolume);
-    FSFXVolume := Clamp01(ASettings.SFXVolume);
-    FEnableAlarmDucking := ASettings.EnableAlarmDucking;
-    if ASettings.AlarmCooldownMs > 0 then
-      FAlarmCooldownMs := Cardinal(ASettings.AlarmCooldownMs)
+    if ASoundsDir <> '' then
+      FSoundsDir := IncludeTrailingPathDelimiter(ASoundsDir)
     else
-      FAlarmCooldownMs := AUDIO_ALARM_COOLDOWN_MS;
-    ConfigureDefaultCooldowns;
+      FSoundsDir := '';
 
-    if not LoadBASSLibrary(ADllPath) then
+    if not BASS_Init(-1, AUDIO_SAMPLE_RATE, 0, AWindowHandle, nil) then
     begin
-      FLastError := 'Failed to load bass.dll; running in silent mode.';
-      Exit(False);
+      ErrCode := BASS_ErrorGetCode;
+      if ErrCode <> BASS_ERROR_ALREADY then
+        Exit(False);
+      FBassOwned := False;
+    end
+    else
+      FBassOwned := True;
+
+    BASS_SetVolume(1.0);
+
+    // Load or synthesize SFX clips
+    for Clip := Low(TAudioClipId) to High(TAudioClipId) do
+    begin
+      FSamples[Clip] := TryLoadSampleFile(CLIP_FILE_NAMES[Clip], 4, BASS_SAMPLE_OVER_POS);
+      if FSamples[Clip] = 0 then
+        FSamples[Clip] := BakeFallbackSFX(Clip);
     end;
 
-    // Low-latency buffer settings suitable for Win32 desktop mixing
-    BASS_SetConfig(BASS_CONFIG_BUFFER, 200);
-    BASS_SetConfig(BASS_CONFIG_UPDATEPERIOD, 20);
-    BASS_SetConfig(BASS_CONFIG_DEV_DEFAULT, 1);
-
-    if not BASS_Init(-1, AUDIO_DEFAULT_FREQ, 0, AWindowHandle, nil) then
+    // Load or synthesize continuous station ambient hum
+    FAmbientStream := TryLoadAmbientStream('ambient_hum');
+    if FAmbientStream <> 0 then
+      FAmbientChannel := FAmbientStream
+    else
     begin
-      FLastError := 'BASS_Init failed: ' + BASS_ErrorToString(BASS_ErrorGetCode);
-      Exit(False);
+      FAmbientSample := BakeFallbackAmbient;
+      if FAmbientSample <> 0 then
+        FAmbientChannel := BASS_SampleGetChannel(FAmbientSample, False);
+    end;
+
+    if FAmbientChannel <> 0 then
+    begin
+      BASS_ChannelSetAttribute(FAmbientChannel, BASS_ATTRIB_VOL, EffectiveAmbientVolume);
+      BASS_ChannelPlay(FAmbientChannel, False);
     end;
 
     FInitialized := True;
-    PreloadAudioAssets;
-    ApplyAmbientVolumeSlide(0);
     Result := True;
   finally
     FLock.Release;
@@ -368,139 +502,49 @@ procedure TAudioManager.Shutdown;
 begin
   FLock.Acquire;
   try
-    if FInitialized then
+    if not FInitialized then
+      Exit;
+
+    FreeHandlesInternal;
+
+    if FBassOwned then
     begin
-      UnloadAudioAssets;
-      if IsBASSLoaded then
-        BASS_Free;
-      FInitialized := False;
+      BASS_Free;
+      FBassOwned := False;
     end;
-    FIsDucked := False;
-    FDuckUntilTick := 0;
+
+    FInitialized := False;
   finally
     FLock.Release;
   end;
 end;
 
-procedure TAudioManager.ApplySettings(const ASettings: TAppSettings);
-begin
-  FLock.Acquire;
-  try
-    FAudioEnabled := ASettings.AudioEnabled;
-    FMasterVolume := Clamp01(ASettings.MasterVolume);
-    FAmbientVolume := Clamp01(ASettings.AmbientVolume);
-    FSFXVolume := Clamp01(ASettings.SFXVolume);
-    FEnableAlarmDucking := ASettings.EnableAlarmDucking;
-    if ASettings.AlarmCooldownMs > 0 then
-      FAlarmCooldownMs := Cardinal(ASettings.AlarmCooldownMs)
-    else
-      FAlarmCooldownMs := AUDIO_ALARM_COOLDOWN_MS;
-    ConfigureDefaultCooldowns;
-
-    if not FEnableAlarmDucking then
-      FIsDucked := False;
-
-    ApplyAmbientVolumeSlide(150);
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TAudioManager.StartAmbient;
-begin
-  FLock.Acquire;
-  try
-    if (not FInitialized) or (FAmbientStream = 0) then
-      Exit;
-
-    ApplyAmbientVolumeSlide(0);
-    if BASS_ChannelIsActive(FAmbientStream) <> BASS_ACTIVE_PLAYING then
-      BASS_ChannelPlay(FAmbientStream, False);
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TAudioManager.StopAmbient;
-begin
-  FLock.Acquire;
-  try
-    if (not FInitialized) or (FAmbientStream = 0) then
-      Exit;
-
-    BASS_ChannelStop(FAmbientStream);
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TAudioManager.PlaySFX(AClip: TAudioClipId; AVolumeScale: Single);
+procedure TAudioManager.PlaySFX(AClip: TAudioClipId);
 var
   NowTick: QWord;
-  Cooldown: Cardinal;
   Chan: HCHANNEL;
   Vol: Single;
 begin
-  if (not FInitialized) or (not FAudioEnabled) or (AClip = acAmbientStation) then
-    Exit;
-
   FLock.Acquire;
   try
-    if FSamples[AClip] = 0 then
+    if (not FInitialized) or FMuted or (FSamples[AClip] = 0) then
       Exit;
 
-    // Suppress simulation alarms/thrusters while paused; keep tactical UI clicks audible
-    if FSimPaused and (not IsUIClip(AClip)) then
-      Exit;
-
-    // Per-clip debounce prevents audio clipping during 20x-60x time acceleration
     NowTick := GetTickCount64;
-    Cooldown := FClipCooldownMs[AClip];
-    if (Cooldown > 0) and (FLastPlayTick[AClip] > 0) and
-       ((NowTick - FLastPlayTick[AClip]) < Cooldown) then
+    if (NowTick - FLastPlayTick[AClip]) < FCooldownMs[AClip] then
       Exit;
 
-    Chan := BASS_SampleGetChannel(FSamples[AClip], 0);
-    if Chan = 0 then
+    Vol := EffectiveSFXVolume(AClip);
+    if Vol <= 0.001 then
       Exit;
 
-    Vol := CalcEffectiveSFXVolume(AVolumeScale);
-    BASS_ChannelSetAttribute(Chan, BASS_ATTRIB_VOL, Vol);
-    if BASS_ChannelPlay(Chan, True) then
+    Chan := BASS_SampleGetChannel(FSamples[AClip], False);
+    if Chan <> 0 then
     begin
-      FLastPlayTick[AClip] := NowTick;
-      if IsAlarmClip(AClip) then
-        TriggerAmbientDucking(NowTick);
+      BASS_ChannelSetAttribute(Chan, BASS_ATTRIB_VOL, Vol);
+      if BASS_ChannelPlay(Chan, True) then
+        FLastPlayTick[AClip] := NowTick;
     end;
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TAudioManager.StopSFX(AClip: TAudioClipId);
-begin
-  if not FInitialized then
-    Exit;
-
-  FLock.Acquire;
-  try
-    if (AClip <> acAmbientStation) and (FSamples[AClip] <> 0) then
-      BASS_SampleStop(FSamples[AClip]);
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TAudioManager.StopAllSimulationSFX;
-begin
-  if not FInitialized then
-    Exit;
-
-  FLock.Acquire;
-  try
-    if FSamples[acAlarmCritical] <> 0 then BASS_SampleStop(FSamples[acAlarmCritical]);
-    if FSamples[acAlarmWarning]  <> 0 then BASS_SampleStop(FSamples[acAlarmWarning]);
-    if FSamples[acThrusterBurn]  <> 0 then BASS_SampleStop(FSamples[acThrusterBurn]);
   finally
     FLock.Release;
   end;
@@ -512,39 +556,23 @@ begin
   try
     if FSimPaused = APaused then
       Exit;
-
     FSimPaused := APaused;
-    if FSimPaused then
-    begin
-      if FInitialized then
-      begin
-        if FSamples[acAlarmCritical] <> 0 then BASS_SampleStop(FSamples[acAlarmCritical]);
-        if FSamples[acAlarmWarning]  <> 0 then BASS_SampleStop(FSamples[acAlarmWarning]);
-        if FSamples[acThrusterBurn]  <> 0 then BASS_SampleStop(FSamples[acThrusterBurn]);
-      end;
-      FIsDucked := False;
-    end;
-
-    ApplyAmbientVolumeSlide(250);
+    if FInitialized then
+      UpdateAmbientGain(180);
   finally
     FLock.Release;
   end;
 end;
 
-procedure TAudioManager.SetEnabled(AEnabled: Boolean);
+procedure TAudioManager.SetMuted(AMuted: Boolean);
 begin
   FLock.Acquire;
   try
-    if FAudioEnabled = AEnabled then
+    if FMuted = AMuted then
       Exit;
-
-    FAudioEnabled := AEnabled;
-    if not FAudioEnabled then
-    begin
-      if FInitialized then
-        StopAllSimulationSFX;
-    end;
-    ApplyAmbientVolumeSlide(120);
+    FMuted := AMuted;
+    if FInitialized then
+      UpdateAmbientGain(80);
   finally
     FLock.Release;
   end;
@@ -555,7 +583,8 @@ begin
   FLock.Acquire;
   try
     FMasterVolume := Clamp01(AVolume);
-    ApplyAmbientVolumeSlide(80);
+    if FInitialized then
+      UpdateAmbientGain(60);
   finally
     FLock.Release;
   end;
@@ -566,7 +595,8 @@ begin
   FLock.Acquire;
   try
     FAmbientVolume := Clamp01(AVolume);
-    ApplyAmbientVolumeSlide(80);
+    if FInitialized then
+      UpdateAmbientGain(60);
   finally
     FLock.Release;
   end;
@@ -582,22 +612,18 @@ begin
   end;
 end;
 
-procedure TAudioManager.Update;
+procedure TAudioManager.SetVolumes(AMaster, AAmbient, ASFX: Single);
 begin
-  if (not FInitialized) or (not FIsDucked) then
-    Exit;
-
   FLock.Acquire;
   try
-    if FIsDucked and (GetTickCount64 >= FDuckUntilTick) then
-    begin
-      FIsDucked := False;
-      ApplyAmbientVolumeSlide(DUCK_RELEASE_SLIDE_MS);
-    end;
+    FMasterVolume  := Clamp01(AMaster);
+    FAmbientVolume := Clamp01(AAmbient);
+    FSFXVolume     := Clamp01(ASFX);
+    if FInitialized then
+      UpdateAmbientGain(60);
   finally
     FLock.Release;
   end;
 end;
 
 end.
-

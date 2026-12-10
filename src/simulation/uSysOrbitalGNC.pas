@@ -32,7 +32,7 @@ type
     Guidance, Navigation, and Control (GNC) orbital mechanics & propulsion solver.
     Tracks 90-minute sunlit/eclipse orbital cycles, atmospheric drag decay
     interpolated across altitude bands (420/380/320 km), thruster reboost burns,
-    and debris-avoidance propulsion maneuvers. }
+    and debris-avoidance propulsion maneuvers with full NaN/bounds safety. }
   TSysOrbitalGNC = class
   private
     FOrbitAngleDeg: Double;
@@ -43,6 +43,9 @@ type
     FLastPhase: TOrbitPhase;
     FLastResult: TOrbitalStepResult;
 
+    function GetIsThrusterFiring: Boolean; inline;
+    function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
+    function NormalizeAngleDeg(AAngleDeg: Double): Double; inline;
     function CalcDecayCoeffPerRatio(
       AAltitudeKm: Double;
       const ABalancing: TBalancingConfig
@@ -61,7 +64,7 @@ type
       AInitialAngleDeg: Double = 15.0
     );
 
-    // Hydrates internal GNC state from a loaded mission snapshot.
+    // Hydrates internal GNC state from a loaded mission snapshot (NaN-safe).
     procedure LoadState(AAltitudeKm, AOrbitAngleDeg: Double);
 
     // Fuel cost estimators for HUD previews and command validation.
@@ -103,19 +106,20 @@ type
     property OrbitAngleDeg: Double read FOrbitAngleDeg;
     property AltitudeKm: Double read FAltitudeKm;
     property TargetAltitudeKm: Double read FTargetAltitudeKm;
-    property IsThrusterFiring: Boolean read FIsBurningReboost;
+    property IsThrusterFiring: Boolean read GetIsThrusterFiring;
     property LastResult: TOrbitalStepResult read FLastResult;
   end;
 
 implementation
 
 const
-  INV_SECONDS_PER_DAY   = 1.0 / SECONDS_PER_DAY;
-  EARTH_RADIUS_KM       = 6371.0;
-  MAX_OPERATIONAL_ALT   = 460.0;
-  REBOOST_CLIMB_KM_SEC  = 0.04;  // Smooth altitude climb rate during active burn
-  AVOIDANCE_BURN_VIS_S  = 12.0;  // Visual thruster plume duration for avoidance burn
-  MIN_DECAY_COEFF       = 18.0;  // Floor above 450 km
+  INV_SECONDS_PER_DAY     = 1.0 / SECONDS_PER_DAY;
+  EARTH_RADIUS_KM         = 6371.0;
+  MAX_OPERATIONAL_ALT     = 460.0;
+  REBOOST_CLIMB_KM_SEC    = 0.04;  // Smooth altitude climb rate during active burn
+  AVOIDANCE_BURN_VIS_S    = 12.0;  // Visual thruster plume duration for avoidance burn
+  MIN_DECAY_COEFF         = 18.0;  // Floor above 450 km
+  MIN_THRUSTER_INTEG_PCT  = 5.0;   // Thrusters inoperable if CORE integrity <= 5%
 
 { TSysOrbitalGNC }
 
@@ -125,34 +129,55 @@ begin
   Reset(DEF_NOMINAL_ALT_KM, 15.0);
 end;
 
-procedure TSysOrbitalGNC.Reset(AInitialAltitudeKm, AInitialAngleDeg: Double);
+function TSysOrbitalGNC.GetIsThrusterFiring: Boolean;
 begin
-  FAltitudeKm := AInitialAltitudeKm;
-  FTargetAltitudeKm := AInitialAltitudeKm;
-  FOrbitAngleDeg := AInitialAngleDeg;
-  FIsBurningReboost := False;
-  FAvoidanceBurnRemSec := 0.0;
-  FLastPhase := opSunlit;
-  FillChar(FLastResult, SizeOf(FLastResult), 0);
+  Result := FIsBurningReboost or (FAvoidanceBurnRemSec > 0.0);
 end;
 
-procedure TSysOrbitalGNC.LoadState(AAltitudeKm, AOrbitAngleDeg: Double);
+function TSysOrbitalGNC.SafeClampD(AVal, AMin, AMax, ADefault: Double): Double;
+begin
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
+    Result := AMin
+  else if AVal > AMax then
+    Result := AMax
+  else
+    Result := AVal;
+end;
+
+function TSysOrbitalGNC.NormalizeAngleDeg(AAngleDeg: Double): Double;
+begin
+  if IsNan(AAngleDeg) or IsInfinite(AAngleDeg) then
+    Exit(0.0);
+  Result := AAngleDeg - (360.0 * Floor(AAngleDeg / 360.0));
+  if (Result < 0.0) or (Result >= 360.0) then
+    Result := 0.0;
+end;
+
+procedure TSysOrbitalGNC.Reset(AInitialAltitudeKm, AInitialAngleDeg: Double);
 var
   OrbitFrac, SunlitFrac: Double;
 begin
-  FAltitudeKm := AAltitudeKm;
-  FTargetAltitudeKm := AAltitudeKm;
-  FOrbitAngleDeg := AOrbitAngleDeg;
+  FAltitudeKm := SafeClampD(AInitialAltitudeKm, LIMIT_MIN_ALT_KM, MAX_OPERATIONAL_ALT, DEF_NOMINAL_ALT_KM);
+  FTargetAltitudeKm := FAltitudeKm;
+  FOrbitAngleDeg := NormalizeAngleDeg(AInitialAngleDeg);
   FIsBurningReboost := False;
   FAvoidanceBurnRemSec := 0.0;
 
   OrbitFrac := FOrbitAngleDeg / 360.0;
-  OrbitFrac := OrbitFrac - Floor(OrbitFrac);
   SunlitFrac := DEF_SUNLIT_DURATION_SEC / DEF_ORBIT_DURATION_SEC;
   if OrbitFrac < SunlitFrac then
     FLastPhase := opSunlit
   else
     FLastPhase := opEclipse;
+
+  FillChar(FLastResult, SizeOf(FLastResult), 0);
+end;
+
+procedure TSysOrbitalGNC.LoadState(AAltitudeKm, AOrbitAngleDeg: Double);
+begin
+  Reset(AAltitudeKm, AOrbitAngleDeg);
 end;
 
 function TSysOrbitalGNC.CalcDecayCoeffPerRatio(
@@ -214,7 +239,9 @@ begin
     Exit(False);
 
   for I := 0 to AStation.ModuleCount - 1 do
-    if AStation.Modules[I].HasMainThrusters and AStation.Modules[I].EffectivePowerOnline then
+    if AStation.Modules[I].HasMainThrusters and
+       AStation.Modules[I].EffectivePowerOnline and
+       (AStation.Modules[I].State.IntegrityPct > MIN_THRUSTER_INTEG_PCT) then
       Exit(True);
 
   Result := False;
@@ -226,14 +253,18 @@ function TSysOrbitalGNC.EstimateReboostFuelKg(
   const ABalancing: TBalancingConfig
 ): Double;
 var
-  DeltaKm, MassTon: Double;
+  ClampedTarget, DeltaKm, MassTon: Double;
 begin
-  if (AStation = nil) or (ATargetAltKm <= FAltitudeKm) then
+  if (AStation = nil) or IsNan(ATargetAltKm) or IsInfinite(ATargetAltKm) then
     Exit(0.0);
 
-  DeltaKm := Min(ATargetAltKm, MAX_OPERATIONAL_ALT) - FAltitudeKm;
-  MassTon := AStation.GetTotalMassTon;
-  Result := DeltaKm * MassTon * ABalancing.ReboostHydrazinePerTonKm;
+  ClampedTarget := SafeClampD(ATargetAltKm, LIMIT_MIN_ALT_KM, MAX_OPERATIONAL_ALT, FAltitudeKm);
+  if ClampedTarget <= FAltitudeKm then
+    Exit(0.0);
+
+  DeltaKm := ClampedTarget - FAltitudeKm;
+  MassTon := Max(1.0, AStation.GetTotalMassTon);
+  Result := DeltaKm * MassTon * Max(0.0, ABalancing.ReboostHydrazinePerTonKm);
 end;
 
 function TSysOrbitalGNC.EstimateDebrisAvoidanceFuelKg(
@@ -244,7 +275,7 @@ begin
   if AStation = nil then
     Exit(0.0);
 
-  Result := AStation.GetTotalMassTon * ABalancing.DebrisAvoidHydrazinePerTon;
+  Result := Max(1.0, AStation.GetTotalMassTon) * Max(0.0, ABalancing.DebrisAvoidHydrazinePerTon);
 end;
 
 function TSysOrbitalGNC.StartReboost(
@@ -256,10 +287,11 @@ var
   ClampedTarget, NeededFuel: Double;
 begin
   Result := False;
-  if (AStation = nil) or (not HasThrustersOnline(AStation)) then
+  if (AStation = nil) or (not HasThrustersOnline(AStation)) or
+     IsNan(ATargetAltKm) or IsInfinite(ATargetAltKm) then
     Exit;
 
-  ClampedTarget := Min(ATargetAltKm, MAX_OPERATIONAL_ALT);
+  ClampedTarget := SafeClampD(ATargetAltKm, LIMIT_MIN_ALT_KM, MAX_OPERATIONAL_ALT, FAltitudeKm);
   if ClampedTarget <= (FAltitudeKm + 0.05) then
     Exit;
 
@@ -287,12 +319,17 @@ begin
     Exit;
 
   FuelReq := EstimateDebrisAvoidanceFuelKg(AStation, ABalancing);
-  if AStation.GetTotalHydrazineKg < FuelReq then
+  if (FuelReq <= 0.0) or (AStation.GetTotalHydrazineKg < FuelReq) then
     Exit;
 
   FuelTaken := AStation.ConsumeStationHydrazine(FuelReq);
   if FuelTaken < (FuelReq * 0.99) then
+  begin
+    // Refund partial draw if burn could not be committed
+    if FuelTaken > 0.0 then
+      AStation.DistributeHydrazine(FuelTaken);
     Exit;
+  end;
 
   // Blueprint 9.3D: Avoidance burn yields +0.5 to +1.2 km altitude bonus
   BonusSpan := Max(0.0, ABalancing.DebrisAvoidAltBonusMaxKm - ABalancing.DebrisAvoidAltBonusMinKm);
@@ -327,17 +364,15 @@ var
   ThrusterActive: Boolean;
 begin
   FillChar(AResult, SizeOf(AResult), 0);
-  if (AStation = nil) or (ADtSec <= 0.0) then
+  if (AStation = nil) or IsNan(ADtSec) or IsInfinite(ADtSec) or (ADtSec <= 0.0) then
     Exit;
 
   // 1. Advance orbital angle and compute sunlit/eclipse phase
-  OrbitDurSec := Max(60.0, ABalancing.OrbitDurationMin * SECONDS_PER_MINUTE);
+  OrbitDurSec  := Max(60.0, ABalancing.OrbitDurationMin * SECONDS_PER_MINUTE);
   SunlitDurSec := Max(10.0, ABalancing.SunlitDurationMin * SECONDS_PER_MINUTE);
-  SunlitFrac := Min(0.95, SunlitDurSec / OrbitDurSec);
+  SunlitFrac   := SafeClampD(SunlitDurSec / OrbitDurSec, 0.05, 0.95, 0.611);
 
-  FOrbitAngleDeg := FOrbitAngleDeg + (360.0 * (ADtSec / OrbitDurSec));
-  if FOrbitAngleDeg >= 360.0 then
-    FOrbitAngleDeg := FOrbitAngleDeg - (360.0 * Floor(FOrbitAngleDeg / 360.0));
+  FOrbitAngleDeg := NormalizeAngleDeg(FOrbitAngleDeg + (360.0 * (ADtSec / OrbitDurSec)));
 
   OrbitFrac := FOrbitAngleDeg / 360.0;
   if OrbitFrac < SunlitFrac then
@@ -355,8 +390,8 @@ begin
   FLastPhase := CurPhase;
 
   // 2. Compute atmospheric drag orbital decay (Blueprint 8.5)
-  TotalMassTon := Max(1.0, AStation.GetTotalMassTon);
-  TotalDragM2  := Max(0.0, AStation.GetTotalDragAreaM2);
+  TotalMassTon  := Max(1.0, AStation.GetTotalMassTon);
+  TotalDragM2   := Max(0.0, AStation.GetTotalDragAreaM2);
   DragMassRatio := TotalDragM2 / TotalMassTon;
 
   DecayCoeff := CalcDecayCoeffPerRatio(FAltitudeKm, ABalancing);
@@ -373,13 +408,13 @@ begin
       FIsBurningReboost := False
     else
     begin
-      ClimbKm := Min(REBOOST_CLIMB_KM_SEC * ADtSec, FTargetAltitudeKm - FAltitudeKm);
+      ClimbKm    := Min(REBOOST_CLIMB_KM_SEC * ADtSec, FTargetAltitudeKm - FAltitudeKm);
       FuelNeeded := ClimbKm * TotalMassTon * ABalancing.ReboostHydrazinePerTonKm;
-      FuelUsed := AStation.ConsumeStationHydrazine(FuelNeeded);
+      FuelUsed   := AStation.ConsumeStationHydrazine(FuelNeeded);
 
       if (FuelNeeded > 1e-9) and (FuelUsed > 1e-6) then
       begin
-        FAltitudeKm := FAltitudeKm + ClimbKm * (FuelUsed / FuelNeeded);
+        FAltitudeKm := Min(MAX_OPERATIONAL_ALT, FAltitudeKm + ClimbKm * (FuelUsed / FuelNeeded));
         ThrusterActive := True;
         if (FuelUsed < (FuelNeeded * 0.99)) or (FAltitudeKm >= (FTargetAltitudeKm - 1e-4)) then
           FIsBurningReboost := False;
@@ -411,4 +446,3 @@ begin
 end;
 
 end.
-

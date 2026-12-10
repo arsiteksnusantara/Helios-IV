@@ -97,10 +97,7 @@ type
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
 
-    // Binds the flat backing storage array owned by TLogConsoleController.
     procedure BindStorage(AEntriesPtr: Pointer);
-
-    // Replaces the visible row index map and updates scroll position cleanly.
     procedure SetFilteredMap(const AIndices: array of Integer; ACount: Integer; AScrollIfPinned: Boolean);
     procedure ScrollToBottom;
     procedure ResetSelection;
@@ -114,15 +111,14 @@ type
   { TLogConsoleController
     Bottom-docked mission event console controller for HELIOS-IV.
     Polls TSimulationThread with O(1) version dirty checks, maintains a flat
-    fixed-capacity ring buffer, applies instant severity filtering, and routes
-    clickable alerts directly to the viewport/inspector jump handler. }
+    fixed-capacity ring buffer, applies instant severity filtering (Semua,
+    Peringatan, Kritis), and routes clickable alerts to the viewport/inspector. }
   TLogConsoleController = class
   private
     FHostPanel: TDarkPanel;
     FSimThread: TSimulationThread;
     FAudio: TAudioManager;
 
-    // Pre-allocated flat log storage (zero heap allocations during polling)
     FEntries: TLogBatchBuffer;
     FEntryCount: Integer;
     FPollBatch: TLogBatchBuffer;
@@ -136,12 +132,10 @@ type
     FLastLayoutHeight: Integer;
     FLastDPI: Integer;
 
-    // Pre-allocated UI controls owned by FHostPanel
+    // 3 Blueprint Filter Tabs + Utility Controls
     FBtnAll: TDarkButton;
-    FBtnCrit: TDarkButton;
     FBtnWarn: TDarkButton;
-    FBtnInfo: TDarkButton;
-    FBtnSys: TDarkButton;
+    FBtnCrit: TDarkButton;
     FBtnAutoScroll: TDarkButton;
     FBtnClear: TDarkButton;
     FListView: TDarkLogListView;
@@ -176,22 +170,12 @@ type
     );
     destructor Destroy; override;
 
-    // Attaches or swaps the background simulation thread source.
     procedure AttachSimThread(ASimThread: TSimulationThread);
-
-    // Lightweight O(1) polling call invoked by the Main Thread UI timer (4-10 Hz).
     procedure PollFromSimThread;
-
-    // Full synchronization (call after StartNewMission or LoadSaveGame).
     procedure SyncAllFromSimThread;
-
-    // Direct local append (e.g., UI-originated system notice).
     procedure AppendEntry(const AEntry: TLogEntryRec);
-
-    // Clears only the local console display buffer (keeps simulation thread history intact).
     procedure ClearDisplay;
 
-    // Filter & scroll controls.
     procedure SetFilterMode(AMode: TLogFilterMode);
     procedure SetAutoScroll(AEnabled: Boolean);
     procedure InvalidateLayout; inline;
@@ -209,12 +193,12 @@ const
   SCROLLBAR_BASE_W   = 11;
   MIN_THUMB_H_PX     = 18;
 
-  TAG_CRIT: ShortString = 'CRIT';
-  TAG_WARN: ShortString = 'WARN';
-  TAG_INFO: ShortString = 'INFO';
-  TAG_SYS:  ShortString = 'SYS ';
-  TAG_JUMP: ShortString = '[LOCATE]';
-  EMPTY_MSG: ShortString = 'NO TELEMETRY EVENTS MATCH CURRENT FILTER';
+  TAG_CRIT: ShortString = 'KRITIS';
+  TAG_WARN: ShortString = 'PERING';
+  TAG_INFO: ShortString = 'INFO  ';
+  TAG_SYS:  ShortString = 'SISTEM';
+  TAG_JUMP: ShortString = '[LOKASI]';
+  EMPTY_MSG: ShortString = 'TIDAK ADA KEJADIAN TELEMETRI YANG SESUAI FILTER';
 
 function MakeRect(AL, AT, AR, AB: Integer): TRect; inline;
 begin
@@ -409,7 +393,6 @@ begin
     Invalidate;
   end;
 
-  // Automatically disengage auto-scroll when user scrolls upward; re-engage at bottom
   if (Clamped < MaxTop) and FAutoScroll then
     SetAutoScrollInternal(False)
   else if (Clamped = MaxTop) and (MaxTop > 0) and (not FAutoScroll) then
@@ -565,7 +548,6 @@ begin
   if CanFocus then
     SetFocus;
 
-  // Scrollbar interaction
   if HasScrollBar and (X >= Width - FScrollBarW - 2) then
   begin
     GetScrollThumbRect(ThumbRect);
@@ -671,7 +653,6 @@ begin
   else
     RightEdge := Width - 1;
 
-  // Empty state notice
   if (FFilteredCount <= 0) or (FEntriesPtr = nil) then
   begin
     OldFont := SelectObject(DC, FFontMono);
@@ -686,9 +667,9 @@ begin
 
     TimeX  := ScalePx(6, DPI);
     BadgeX := TimeX + ScalePx(76, DPI);
-    BadgeW := ScalePx(36, DPI);
+    BadgeW := ScalePx(50, DPI);
     MsgX   := BadgeX + BadgeW + ScalePx(8, DPI);
-    JumpW  := ScalePx(58, DPI);
+    JumpW  := ScalePx(62, DPI);
     JumpX  := RightEdge - JumpW - ScalePx(4, DPI);
 
     for I := FTopIndex to EndRow do
@@ -740,20 +721,17 @@ begin
 
       TextY := RowY + Max(1, (FRowHeightPx - ScalePx(13, DPI)) shr 1);
 
-      // 1. Simulation timestamp "[HH:MM:SS]"
       OldFont := SelectObject(DC, FFontMono);
       Windows.SetTextColor(DC, DARK_COL_TEXT_MUTED);
       if Length(E.SimTimeLabel) > 0 then
         Windows.TextOutA(DC, TimeX, TextY, @E.SimTimeLabel[1], Length(E.SimTimeLabel));
 
-      // 2. Severity pill badge
       BadgeRect := MakeRect(BadgeX, RowY + 2, BadgeX + BadgeW, RowRect.Bottom - 2);
       Windows.FillRect(DC, BadgeRect, BadgeBrush);
       SelectObject(DC, FFontMonoBold);
       Windows.SetTextColor(DC, TagCol);
       Windows.TextOutA(DC, BadgeX + ScalePx(4, DPI), TextY, @TagStr[1], Length(TagStr));
 
-      // 3. Log message body clipped cleanly before jump tag / scrollbar
       SelectObject(DC, FFontMono);
       Windows.SetTextColor(DC, MsgCol);
       if (E.TargetModuleUID > 0) and (JumpX > MsgX + 32) then
@@ -772,7 +750,6 @@ begin
           nil
         );
 
-      // 4. Clickable "[LOCATE]" cue for module-targeted alerts
       if (E.TargetModuleUID > 0) and (JumpX > MsgX + 32) then
       begin
         SelectObject(DC, FFontMonoBold);
@@ -787,7 +764,6 @@ begin
     end;
   end;
 
-  // Custom slim dark scrollbar
   if HasScrollBar then
   begin
     TrackRect := MakeRect(RightEdge, 1, Width - 1, Height - 1);
@@ -800,7 +776,6 @@ begin
       Windows.FillRect(DC, ThumbRect, FBrushScrollThumb);
   end;
 
-  // Crisp outer frame
   OldPen   := SelectObject(DC, FPenBorder);
   OldBrush := SelectObject(DC, GetStockObject(NULL_BRUSH));
   Windows.Rectangle(DC, 0, 0, Width, Height);
@@ -842,7 +817,7 @@ begin
     FHostPanel.ShowHeader      := True;
     FHostPanel.ShowAccentStrip := True;
     FHostPanel.AccentColor     := DARK_COL_ACCENT_BLUE;
-    FHostPanel.HeaderText      := 'MISSION EVENT LOG';
+    FHostPanel.HeaderText      := 'LOG KEJADIAN & KONSOL SISTEM';
     FHostPanel.OnResize        := @HandleHostResize;
     BuildControls;
     RelayoutIfNeeded;
@@ -871,22 +846,24 @@ begin
   Result.Caption     := ACaption;
   Result.ButtonStyle := AStyle;
   Result.FontSizePt  := 8;
-  Result.MonoFont    := True;
+  Result.MonoFont    := False;
   Result.Tag         := ATag;
   Result.OnClick     := AOnClick;
 end;
 
 procedure TLogConsoleController.BuildControls;
 begin
-  FBtnAll  := CreateToolButton('ALL',  dbsPrimary, Ord(lfmAll),      @HandleFilterClick);
-  FBtnCrit := CreateToolButton('CRIT', dbsDanger,  Ord(lfmCritical), @HandleFilterClick);
-  FBtnWarn := CreateToolButton('WARN', dbsWarning, Ord(lfmWarning),  @HandleFilterClick);
-  FBtnInfo := CreateToolButton('INFO', dbsDefault, Ord(lfmInfo),     @HandleFilterClick);
-  FBtnSys  := CreateToolButton('SYS',  dbsSuccess, Ord(lfmSystem),   @HandleFilterClick);
+  // 3 Blueprint Filter Tabs: Semua | Peringatan | Kritis
+  FBtnAll  := CreateToolButton('Semua',      dbsPrimary, Ord(lfmAll),      @HandleFilterClick);
+  FBtnWarn := CreateToolButton('Peringatan', dbsWarning, Ord(lfmWarning),  @HandleFilterClick);
+  FBtnCrit := CreateToolButton('Kritis',     dbsDanger,  Ord(lfmCritical), @HandleFilterClick);
 
   FBtnAutoScroll := CreateToolButton('TAIL', dbsPrimary, 0, @HandleAutoScrollClick);
-  FBtnAutoScroll.Active := True;
-  FBtnClear      := CreateToolButton('CLR',  dbsDefault, 0, @HandleClearClick);
+  FBtnAutoScroll.MonoFont := True;
+  FBtnAutoScroll.Active   := True;
+
+  FBtnClear := CreateToolButton('CLR', dbsDefault, 0, @HandleClearClick);
+  FBtnClear.MonoFont := True;
 
   FListView := TDarkLogListView.Create(FHostPanel);
   FListView.Parent := FHostPanel;
@@ -901,7 +878,7 @@ end;
 procedure TLogConsoleController.RelayoutIfNeeded;
 var
   DPI: TDPIContext;
-  W, H, HdrH, BtnH, BtnY, BtnW, Gap, X, RightX, Pad: Integer;
+  W, H, HdrH, TabY, TabH, Gap, X, RightX, Pad: Integer;
 begin
   if FHostPanel = nil then
     Exit;
@@ -922,42 +899,33 @@ begin
   HdrH := FHostPanel.GetScaledHeaderHeight;
   Pad  := DPI.Px(6);
   Gap  := DPI.Px(4);
-  BtnH := Max(16, HdrH - DPI.Px(4));
-  BtnY := Max(2, (HdrH - BtnH) shr 1);
-  BtnW := DPI.Px(44);
+  TabH := DPI.Px(22);
+  TabY := HdrH + DPI.Px(4);
 
-  // Right-aligned utility buttons inside panel header strip
+  // Left-aligned 3 blueprint filter tabs directly beneath panel header
+  X := Pad;
+  FBtnAll.SetBounds(X, TabY, DPI.Px(64), TabH);
+  Inc(X, DPI.Px(64) + Gap);
+
+  FBtnWarn.SetBounds(X, TabY, DPI.Px(82), TabH);
+  Inc(X, DPI.Px(82) + Gap);
+
+  FBtnCrit.SetBounds(X, TabY, DPI.Px(58), TabH);
+
+  // Right-aligned utility buttons on the same filter strip
   RightX := W - Pad;
-
   Dec(RightX, DPI.Px(38));
-  FBtnClear.SetBounds(RightX, BtnY, DPI.Px(38), BtnH);
+  FBtnClear.SetBounds(RightX, TabY, DPI.Px(38), TabH);
 
   Dec(RightX, Gap + DPI.Px(44));
-  FBtnAutoScroll.SetBounds(RightX, BtnY, DPI.Px(44), BtnH);
+  FBtnAutoScroll.SetBounds(RightX, TabY, DPI.Px(44), TabH);
 
-  // Severity filter pills tucked left of utility controls
-  Dec(RightX, Gap * 2 + BtnW);
-  FBtnSys.SetBounds(RightX, BtnY, BtnW, BtnH);
-
-  Dec(RightX, Gap + BtnW);
-  FBtnInfo.SetBounds(RightX, BtnY, BtnW, BtnH);
-
-  Dec(RightX, Gap + BtnW);
-  FBtnWarn.SetBounds(RightX, BtnY, BtnW, BtnH);
-
-  Dec(RightX, Gap + BtnW);
-  FBtnCrit.SetBounds(RightX, BtnY, BtnW, BtnH);
-
-  Dec(RightX, Gap + BtnW);
-  X := RightX;
-  FBtnAll.SetBounds(X, BtnY, BtnW, BtnH);
-
-  // Main virtual log viewport occupies full panel body beneath header
+  // Virtual log viewport occupies remaining panel area
   FListView.SetBounds(
     Pad,
-    HdrH + DPI.Px(4),
+    TabY + TabH + DPI.Px(4),
     Max(32, W - (Pad * 2)),
-    Max(24, H - HdrH - DPI.Px(8))
+    Max(24, H - (TabY + TabH + DPI.Px(8)))
   );
 end;
 
@@ -995,10 +963,8 @@ begin
     Exit;
 
   FBtnAll.Active        := (FFilterMode = lfmAll);
-  FBtnCrit.Active       := (FFilterMode = lfmCritical);
   FBtnWarn.Active       := (FFilterMode = lfmWarning);
-  FBtnInfo.Active       := (FFilterMode = lfmInfo);
-  FBtnSys.Active        := (FFilterMode = lfmSystem);
+  FBtnCrit.Active       := (FFilterMode = lfmCritical);
   FBtnAutoScroll.Active := FAutoScroll;
 end;
 
@@ -1011,7 +977,6 @@ begin
   end
   else
   begin
-    // Fixed-capacity FIFO slide (MAX_LOG_ENTRIES = 128, ~24 KB single Move)
     Move(FEntries[1], FEntries[0], SizeUInt(MAX_LOG_ENTRIES - 1) * SizeOf(TLogEntryRec));
     FEntries[MAX_LOG_ENTRIES - 1] := AEntry;
   end;
@@ -1038,7 +1003,6 @@ begin
   if FSimThread = nil then
     Exit;
 
-  // O(1) lock-light check: skip all copying when no new logs were generated
   CurVer := FSimThread.GetLogVersion;
   if CurVer = FLastLogVersion then
     Exit;
@@ -1052,10 +1016,7 @@ begin
     RebuildFilteredView(True);
   end
   else
-  begin
-    // Log ID counter reset (e.g., StartNewMission or LoadSaveGame): perform clean resync
     SyncAllFromSimThread;
-  end;
 end;
 
 procedure TLogConsoleController.SyncAllFromSimThread;

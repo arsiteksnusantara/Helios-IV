@@ -253,7 +253,7 @@ begin
   begin
     ABmp.PixelFormat := pf32bit;
     ABmp.SetSize(AWidth, AHeight);
-    ABmp.HandleNeeded;
+    if ABmp.Handle = 0 then;
   end;
 end;
 
@@ -727,4 +727,3 @@ begin
 end;
 
 end.
-

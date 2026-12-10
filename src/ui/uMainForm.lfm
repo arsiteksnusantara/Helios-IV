@@ -4,8 +4,8 @@ object MainForm: TMainForm
   Top = 80
   Width = 1440
   Caption = 'HELIOS-IV // Orbital Station Operations Simulator'
-  ClientHeight = 749
-  ClientWidth = 1370
+  ClientHeight = 820
+  ClientWidth = 1440
   Color = 1576970
   Constraints.MinHeight = 640
   Constraints.MinWidth = 1024
@@ -40,12 +40,12 @@ object MainForm: TMainForm
   end
   object pnlBottomDock: TPanel
     Left = 0
-    Height = 192
-    Top = 557
+    Height = 168
+    Top = 581
     Width = 1370
     Align = alBottom
     BevelOuter = bvNone
-    ClientHeight = 192
+    ClientHeight = 168
     ClientWidth = 1370
     Color = 1576970
     Constraints.MinHeight = 136
@@ -56,12 +56,12 @@ object MainForm: TMainForm
     TabOrder = 1
     object pnlChartHost: TPanel
       Left = 915
-      Height = 192
+      Height = 168
       Top = 0
       Width = 455
       Align = alClient
       BevelOuter = bvNone
-      ClientHeight = 192
+      ClientHeight = 168
       ClientWidth = 455
       Color = 2233870
       Constraints.MinWidth = 300
@@ -72,7 +72,7 @@ object MainForm: TMainForm
       TabOrder = 0
       object pbTelemetryChart: TPaintBox
         Left = 0
-        Height = 192
+        Height = 168
         Top = 0
         Width = 455
         Align = alClient
@@ -83,7 +83,7 @@ object MainForm: TMainForm
     end
     object pnlLogHost: TPanel
       Left = 0
-      Height = 192
+      Height = 168
       Top = 0
       Width = 915
       Align = alLeft
@@ -101,7 +101,7 @@ object MainForm: TMainForm
     Cursor = crVSplit
     Left = 0
     Height = 5
-    Top = 552
+    Top = 576
     Width = 1370
     Align = alBottom
     Color = 2759698
@@ -110,10 +110,10 @@ object MainForm: TMainForm
     ResizeAnchor = akBottom
   end
   object pnlRightDock: TPanel
-    Left = 1050
-    Height = 498
+    Left = 1005
+    Height = 522
     Top = 54
-    Width = 320
+    Width = 365
     Align = alRight
     BevelOuter = bvNone
     Color = 2233870
@@ -126,8 +126,8 @@ object MainForm: TMainForm
     TabOrder = 2
   end
   object splRight: TSplitter
-    Left = 1045
-    Height = 498
+    Left = 1000
+    Height = 522
     Top = 54
     Width = 5
     Align = alRight
@@ -138,13 +138,13 @@ object MainForm: TMainForm
   end
   object pnlViewportHost: TPanel
     Left = 0
-    Height = 498
+    Height = 522
     Top = 54
-    Width = 1045
+    Width = 1000
     Align = alClient
     BevelOuter = bvNone
-    ClientHeight = 498
-    ClientWidth = 1045
+    ClientHeight = 522
+    ClientWidth = 1000
     Color = 1576970
     DoubleBuffered = False
     ParentBackground = False
@@ -153,9 +153,9 @@ object MainForm: TMainForm
     TabOrder = 3
     object pbViewport: TPaintBox
       Left = 0
-      Height = 498
+      Height = 522
       Top = 0
-      Width = 1045
+      Width = 1000
       Align = alClient
       OnDblClick = pbViewportDblClick
       OnMouseDown = pbViewportMouseDown

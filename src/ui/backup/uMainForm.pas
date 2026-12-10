@@ -139,7 +139,7 @@ type
     FBtnActionOps: TDarkButton;
     FBtnAlertJump: TDarkButton;
 
-    // Floating viewport top-left overlay bar (ALT/VEL + Mode Tampilan)
+    // Floating viewport top-left overlay bar (ALT/VEL + View Mode)
     FViewportHudBar: TDarkPanel;
     FLblViewportInfo: TLabel;
     FLblOverlayTitle: TLabel;
@@ -336,9 +336,9 @@ var
   DPI: TDPIContext;
 begin
   DPI.InitForControl(Self);
-  // Blueprint layout: Grafik Telemetri Tren (kiri) | Splitter | Log Kejadian (kanan)
+  // Blueprint layout: Telemetry Trend Chart (left) | Splitter | Event Log (right)
   pnlChartHost.Align   := alLeft;
-  pnlChartHost.Width   := Max(DPI.Px(400), (ClientWidth * 39) div 100);
+  pnlChartHost.Width   := Max(DPI.Px(400), (ClientWidth * 49) div 100);
 //  splBottomSplit.Align := alLeft;
  // splBottomSplit.Left  := pnlChartHost.Width + 1;
   pnlLogHost.Align     := alClient;
@@ -355,7 +355,7 @@ begin
   pnlChartHost.DoubleBuffered    := True;
 
   ApplyDarkThemeToForm(Self);
-  Caption := 'HELIOS-IV // Kendali Operasi Stasiun Orbital';
+  Caption := 'HELIOS-IV // Orbital Station Operations Control';
 
   if not QueryPerformanceFrequency(FQpcFreq) then
     FQpcFreq := 1000;
@@ -418,7 +418,7 @@ begin
     FAudio
   );
   FLogCtrl.OnJumpToModule := @HandleLogJumpModule;
-  LogPanel.HeaderText := 'LOG KEJADIAN && KONSOL SISTEM';
+  LogPanel.HeaderText := 'EVENT LOG && SYSTEM CONSOLE';
 
   // Initial snapshot sync & framing
   FSnapshotBuffer.ReadForce(FSnap);
@@ -598,13 +598,13 @@ begin
   FLblBrand.Caption := 'HELIOS-IV';
 
   FLblSubBrand := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblSubBrand.Caption := 'KENDALI OPERASI STASIUN ORBITAL';
+  FLblSubBrand.Caption := 'ORBITAL STATION OPERATIONS CONTROL';
 
   FLblClock := CreateHudLabel(FTopPanel, 10, True, True, DARK_COL_ACCENT_GREEN);
-  FLblClock.Caption := 'HARI 01 | 00:00';
+  FLblClock.Caption := 'DAY 01 | 00:00';
 
   FLblPhaseTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblPhaseTitle.Caption := 'FASE TERANG';
+  FLblPhaseTitle.Caption := 'SUNLIT PHASE';
   FLblPhaseVal := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_TEXT_PRIMARY);
   FLblPhaseVal.Caption := '55m';
 
@@ -617,11 +617,11 @@ begin
 
   // KPI Blocks (Title above Value)
   FLblKpiPowerTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblKpiPowerTitle.Caption := 'DAYA NETTO';
+  FLblKpiPowerTitle.Caption := 'NET POWER';
   FLblKpiPower := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_ACCENT_GREEN);
 
   FLblKpiBattTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblKpiBattTitle.Caption := 'BATERAI';
+  FLblKpiBattTitle.Caption := 'BATTERY';
   FLblKpiBatt := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_TEXT_PRIMARY);
   FBarKpiBatt := TDarkProgressBar.Create(FTopPanel);
   FBarKpiBatt.Parent            := FTopPanel;
@@ -632,7 +632,7 @@ begin
   FBarKpiBatt.LabelText         := '';
 
   FLblKpiCabinTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblKpiCabinTitle.Caption := 'KABIN';
+  FLblKpiCabinTitle.Caption := 'CABIN';
   FLblKpiPress := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_TEXT_PRIMARY);
 
   FLblKpiOrbitTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
@@ -640,14 +640,14 @@ begin
   FLblKpiAlt := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_ACCENT_CYAN);
 
   FLblKpiScoreTitle := CreateHudLabel(FTopPanel, 7, False, False, DARK_COL_TEXT_SECONDARY);
-  FLblKpiScoreTitle.Caption := 'SKOR';
+  FLblKpiScoreTitle.Caption := 'SCORE';
   FLblKpiScore := CreateHudLabel(FTopPanel, 9, True, True, DARK_COL_TEXT_PRIMARY);
 
   // Command deck modal drawers & alert focus shortcut
-  FBtnActionBuild := CreateTopButton(FTopPanel, 'BANGUN', dbsSuccess, Ord(mdkBuild),      @HandleTopActionClick, False);
-  FBtnActionLabs  := CreateTopButton(FTopPanel, 'RISET',  dbsPrimary, Ord(mdkResearch),   @HandleTopActionClick, False);
-  FBtnActionCargo := CreateTopButton(FTopPanel, 'KARGO',  dbsDefault, Ord(mdkCargo),      @HandleTopActionClick, False);
-  FBtnActionOps   := CreateTopButton(FTopPanel, 'OPS',    dbsDefault, Ord(mdkMissionOps), @HandleTopActionClick, False);
+  FBtnActionBuild := CreateTopButton(FTopPanel, 'BUILD',    dbsSuccess, Ord(mdkBuild),      @HandleTopActionClick, False);
+  FBtnActionLabs  := CreateTopButton(FTopPanel, 'RESEARCH', dbsPrimary, Ord(mdkResearch),   @HandleTopActionClick, False);
+  FBtnActionCargo := CreateTopButton(FTopPanel, 'CARGO',    dbsDefault, Ord(mdkCargo),      @HandleTopActionClick, False);
+  FBtnActionOps   := CreateTopButton(FTopPanel, 'OPS',      dbsDefault, Ord(mdkMissionOps), @HandleTopActionClick, False);
 
   FBtnAlertJump := CreateTopButton(FTopPanel, 'NOMINAL', dbsDefault, 0, @HandleAlertJumpClick, False);
 end;
@@ -662,15 +662,15 @@ begin
   FViewportHudBar.BorderColor     := DARK_COL_BORDER;
 
   FLblViewportInfo := CreateHudLabel(FViewportHudBar, 8, True, True, DARK_COL_TEXT_SECONDARY);
-  FLblViewportInfo.Caption := 'ALT: 420.0 KM | VEL: 7.66 KM/S | STASIUN HELIOS-IV';
+  FLblViewportInfo.Caption := 'ALT: 420.0 KM | VEL: 7.66 KM/S | HELIOS-IV STATION';
 
   FLblOverlayTitle := CreateHudLabel(FViewportHudBar, 8, False, False, DARK_COL_TEXT_PRIMARY);
-  FLblOverlayTitle.Caption := 'Mode Tampilan:';
+  FLblOverlayTitle.Caption := 'View Mode:';
 
-  FBtnOvSchem := CreateTopButton(FViewportHudBar, 'Skematis', dbsPrimary, Ord(omSchematic), @HandleOverlayModeClick, False);
-  FBtnOvTherm := CreateTopButton(FViewportHudBar, 'Termal',   dbsDefault, Ord(omThermal),   @HandleOverlayModeClick, False);
-  FBtnOvPower := CreateTopButton(FViewportHudBar, 'Listrik',  dbsDefault, Ord(omPower),     @HandleOverlayModeClick, False);
-  FBtnOvPress := CreateTopButton(FViewportHudBar, 'Tekanan',  dbsDefault, Ord(omPressure),  @HandleOverlayModeClick, False);
+  FBtnOvSchem := CreateTopButton(FViewportHudBar, 'Schematic', dbsPrimary, Ord(omSchematic), @HandleOverlayModeClick, False);
+  FBtnOvTherm := CreateTopButton(FViewportHudBar, 'Thermal',   dbsDefault, Ord(omThermal),   @HandleOverlayModeClick, False);
+  FBtnOvPower := CreateTopButton(FViewportHudBar, 'Power',     dbsDefault, Ord(omPower),     @HandleOverlayModeClick, False);
+  FBtnOvPress := CreateTopButton(FViewportHudBar, 'Pressure',  dbsDefault, Ord(omPressure),  @HandleOverlayModeClick, False);
 end;
 
 procedure TMainForm.BuildChartHeaderControls;
@@ -682,11 +682,11 @@ begin
   FChartHeaderPanel.ShowHeader      := True;
   FChartHeaderPanel.ShowAccentStrip := True;
   FChartHeaderPanel.AccentColor     := DARK_COL_ACCENT_CYAN;
-  FChartHeaderPanel.HeaderText      := 'GRAFIK TELEMETRI TREN';
+  FChartHeaderPanel.HeaderText      := 'TELEMETRY TREND GRAPH';
 
-  FBtnChartAll := CreateTopButton(FChartHeaderPanel, 'SEMUA', dbsPrimary, Ord(tcmCombined), @HandleChartModeClick, False);
-  FBtnChartPwr := CreateTopButton(FChartHeaderPanel, 'DAYA',  dbsDefault, Ord(tcmPower),    @HandleChartModeClick, False);
-  FBtnChartTmp := CreateTopButton(FChartHeaderPanel, 'SUHU',  dbsDefault, Ord(tcmThermal),  @HandleChartModeClick, False);
+  FBtnChartAll := CreateTopButton(FChartHeaderPanel, 'ALL',   dbsPrimary, Ord(tcmCombined), @HandleChartModeClick, False);
+  FBtnChartPwr := CreateTopButton(FChartHeaderPanel, 'POWER', dbsDefault, Ord(tcmPower),    @HandleChartModeClick, False);
+  FBtnChartTmp := CreateTopButton(FChartHeaderPanel, 'TEMP',  dbsDefault, Ord(tcmThermal),  @HandleChartModeClick, False);
   FBtnChartO2  := CreateTopButton(FChartHeaderPanel, 'O2',    dbsDefault, Ord(tcmOxygen),   @HandleChartModeClick, False);
 
   FBtnChartAll.Active := True;
@@ -760,25 +760,25 @@ begin
   // 1. Brand + Subtitle (Left)
   X := DPI.Px(10);
   FLblBrand.SetBounds(X, DPI.Px(5), DPI.Px(160), DPI.Px(22));
-  FLblSubBrand.SetBounds(X, DPI.Px(29), DPI.Px(170), DPI.Px(16));
-  Inc(X, DPI.Px(174));
+  FLblSubBrand.SetBounds(X, DPI.Px(29), DPI.Px(188), DPI.Px(16));
+  Inc(X, DPI.Px(192));
 
   // 2. Mission Clock + Orbit Phase
-  FLblClock.SetBounds(X, DPI.Px(14), DPI.Px(124), DPI.Px(24));
-  Inc(X, DPI.Px(128));
+  FLblClock.SetBounds(X, DPI.Px(14), DPI.Px(118), DPI.Px(24));
+  Inc(X, DPI.Px(122));
 
-  FLblPhaseTitle.SetBounds(X, TopY, DPI.Px(78), DPI.Px(14));
-  FLblPhaseVal.SetBounds(X, MidY, DPI.Px(78), DPI.Px(20));
-  Inc(X, DPI.Px(82));
+  FLblPhaseTitle.SetBounds(X, TopY, DPI.Px(82), DPI.Px(14));
+  FLblPhaseVal.SetBounds(X, MidY, DPI.Px(82), DPI.Px(20));
+  Inc(X, DPI.Px(86));
 
-  // 3. Time Warp Cluster
-  FBtnTimePause.SetBounds(X, DPI.Px(13), DPI.Px(26), BtnH); Inc(X, DPI.Px(29));
-  FBtnTime1x.SetBounds(X, DPI.Px(13), DPI.Px(26), BtnH);    Inc(X, DPI.Px(29));
-  FBtnTime5x.SetBounds(X, DPI.Px(13), DPI.Px(26), BtnH);    Inc(X, DPI.Px(29));
-  FBtnTime20x.SetBounds(X, DPI.Px(13), DPI.Px(30), BtnH);   Inc(X, DPI.Px(33));
-  FBtnTime60x.SetBounds(X, DPI.Px(13), DPI.Px(30), BtnH);   Inc(X, DPI.Px(38));
+  // 3. Time Warp Cluster (wider buttons so '1x' never truncates)
+  FBtnTimePause.SetBounds(X, DPI.Px(13), DPI.Px(28), BtnH); Inc(X, DPI.Px(31));
+  FBtnTime1x.SetBounds(X, DPI.Px(13), DPI.Px(30), BtnH);    Inc(X, DPI.Px(33));
+  FBtnTime5x.SetBounds(X, DPI.Px(13), DPI.Px(30), BtnH);    Inc(X, DPI.Px(33));
+  FBtnTime20x.SetBounds(X, DPI.Px(13), DPI.Px(34), BtnH);   Inc(X, DPI.Px(37));
+  FBtnTime60x.SetBounds(X, DPI.Px(13), DPI.Px(34), BtnH);   Inc(X, DPI.Px(40));
 
-  // 4. KPI Telemetry Readouts (Daya Netto, Baterai, Kabin, Orbit, Skor)
+  // 4. KPI Telemetry Readouts (Net Power, Battery, Cabin, Orbit, Score)
   FLblKpiPowerTitle.SetBounds(X, TopY, DPI.Px(78), DPI.Px(14));
   FLblKpiPower.SetBounds(X, MidY, DPI.Px(78), DPI.Px(20));
   Inc(X, DPI.Px(82));
@@ -799,7 +799,7 @@ begin
   FLblKpiScoreTitle.SetBounds(X, TopY, DPI.Px(72), DPI.Px(14));
   FLblKpiScore.SetBounds(X, MidY, DPI.Px(72), DPI.Px(20));
 
-  // 5. Right-aligned Action Buttons & Alert Status Button (wider so 'BANGUN' never clips)
+  // 5. Right-aligned Action Buttons & Alert Status Button
   RightX := W - DPI.Px(8);
 
   Dec(RightX, DPI.Px(96));
@@ -808,14 +808,14 @@ begin
   Dec(RightX, DPI.Px(6) + DPI.Px(42));
   FBtnActionOps.SetBounds(RightX, DPI.Px(13), DPI.Px(42), BtnH);
 
-  Dec(RightX, Gap + DPI.Px(54));
-  FBtnActionCargo.SetBounds(RightX, DPI.Px(13), DPI.Px(54), BtnH);
-
-  Dec(RightX, Gap + DPI.Px(50));
-  FBtnActionLabs.SetBounds(RightX, DPI.Px(13), DPI.Px(50), BtnH);
+  Dec(RightX, Gap + DPI.Px(56));
+  FBtnActionCargo.SetBounds(RightX, DPI.Px(13), DPI.Px(56), BtnH);
 
   Dec(RightX, Gap + DPI.Px(68));
-  FBtnActionBuild.SetBounds(RightX, DPI.Px(13), DPI.Px(68), BtnH);
+  FBtnActionLabs.SetBounds(RightX, DPI.Px(13), DPI.Px(68), BtnH);
+
+  Dec(RightX, Gap + DPI.Px(56));
+  FBtnActionBuild.SetBounds(RightX, DPI.Px(13), DPI.Px(56), BtnH);
 end;
 
 procedure TMainForm.RelayoutViewportOverlay;
@@ -838,13 +838,13 @@ begin
   Gap  := DPI.Px(4);
   X    := DPI.Px(10);
 
-  FLblOverlayTitle.SetBounds(X, Y, DPI.Px(90), BtnH);
-  Inc(X, DPI.Px(94));
+  FLblOverlayTitle.SetBounds(X, Y, DPI.Px(72), BtnH);
+  Inc(X, DPI.Px(76));
 
-  FBtnOvSchem.SetBounds(X, Y, DPI.Px(68), BtnH); Inc(X, DPI.Px(68) + Gap);
-  FBtnOvTherm.SetBounds(X, Y, DPI.Px(62), BtnH); Inc(X, DPI.Px(62) + Gap);
-  FBtnOvPower.SetBounds(X, Y, DPI.Px(62), BtnH); Inc(X, DPI.Px(62) + Gap);
-  FBtnOvPress.SetBounds(X, Y, DPI.Px(66), BtnH);
+  FBtnOvSchem.SetBounds(X, Y, DPI.Px(74), BtnH); Inc(X, DPI.Px(74) + Gap);
+  FBtnOvTherm.SetBounds(X, Y, DPI.Px(64), BtnH); Inc(X, DPI.Px(64) + Gap);
+  FBtnOvPower.SetBounds(X, Y, DPI.Px(60), BtnH); Inc(X, DPI.Px(60) + Gap);
+  FBtnOvPress.SetBounds(X, Y, DPI.Px(68), BtnH);
 end;
 
 procedure TMainForm.RelayoutChartHeader;
@@ -864,7 +864,7 @@ begin
 
   BtnH := Max(16, HdrH - DPI.Px(4));
   BtnY := Max(2, (HdrH - BtnH) shr 1);
-  BtnW := DPI.Px(46);
+  BtnW := DPI.Px(48);
   Gap  := DPI.Px(3);
   RX   := W - DPI.Px(6);
 
@@ -872,10 +872,10 @@ begin
   FBtnChartO2.SetBounds(RX, BtnY, DPI.Px(34), BtnH);
   Dec(RX, Gap + BtnW);
   FBtnChartTmp.SetBounds(RX, BtnY, BtnW, BtnH);
-  Dec(RX, Gap + BtnW);
-  FBtnChartPwr.SetBounds(RX, BtnY, BtnW, BtnH);
-  Dec(RX, Gap + DPI.Px(62));
-  FBtnChartAll.SetBounds(RX, BtnY, DPI.Px(62), BtnH);
+  Dec(RX, Gap + DPI.Px(54));
+  FBtnChartPwr.SetBounds(RX, BtnY, DPI.Px(54), BtnH);
+  Dec(RX, Gap + DPI.Px(44));
+  FBtnChartAll.SetBounds(RX, BtnY, DPI.Px(44), BtnH);
 end;
 
 procedure TMainForm.RelayoutModalDrawer;
@@ -1001,18 +1001,18 @@ var
 begin
   SetLabelFast(
     FLblClock,
-    'HARI ' + Pad2Int(FSnap.SimDay) + ' | ' + Pad2Int(FSnap.SimHour) + ':' + Pad2Int(FSnap.SimMinute)
+    'DAY ' + Pad2Int(FSnap.SimDay) + ' | ' + Pad2Int(FSnap.SimHour) + ':' + Pad2Int(FSnap.SimMinute)
   );
 
   RemMin := Max(0, Round(FSnap.PhaseRemainingSec / 60.0));
   if FSnap.OrbitPhase = opSunlit then
   begin
-    SetLabelFast(FLblPhaseTitle, 'FASE TERANG');
+    SetLabelFast(FLblPhaseTitle, 'SUNLIT PHASE');
     SetLabelColorFast(FLblPhaseTitle, DARK_COL_ACCENT_AMBER);
   end
   else
   begin
-    SetLabelFast(FLblPhaseTitle, 'FASE GERHANA');
+    SetLabelFast(FLblPhaseTitle, 'ECLIPSE PHASE');
     SetLabelColorFast(FLblPhaseTitle, DARK_COL_ACCENT_BLUE);
   end;
   SetLabelFast(FLblPhaseVal, IntToStr(RemMin) + 'm');
@@ -1065,7 +1065,7 @@ begin
   // Viewport top-left telemetry strip
   SetLabelFast(
     FLblViewportInfo,
-    Format('ALT: %.1f KM | VEL: %.2f KM/S | STASIUN HELIOS-IV', [FSnap.AltitudeKm, FSnap.VelocityKms])
+    Format('ALT: %.1f KM | VEL: %.2f KM/S | HELIOS-IV STATION', [FSnap.AltitudeKm, FSnap.VelocityKms])
   );
 
   // Sync active time-warp pill states
@@ -1091,13 +1091,13 @@ begin
   // Alert status button (top right)
   if FSnap.HasAnyCritical then
   begin
-    FBtnAlertJump.Caption     := '! KRITIS';
+    FBtnAlertJump.Caption     := '! CRITICAL';
     FBtnAlertJump.ButtonStyle := dbsDanger;
     FBtnAlertJump.Active      := True;
   end
   else if FSnap.HasAnyWarning then
   begin
-    FBtnAlertJump.Caption     := '! PERINGATAN';
+    FBtnAlertJump.Caption     := '! WARNING';
     FBtnAlertJump.ButtonStyle := dbsWarning;
     FBtnAlertJump.Active      := True;
   end
@@ -1122,11 +1122,11 @@ begin
   case FModalKind of
     mdkBuild:
       begin
-        FModalDrawer.HeaderText  := 'PASANG MODUL ORBITAL';
+        FModalDrawer.HeaderText  := 'INSTALL ORBITAL MODULE';
         FModalDrawer.AccentColor := DARK_COL_ACCENT_GREEN;
         SetLabelFast(
           FLblModalDesc,
-          Format('Pilih cetak biru modul, lalu klik slot grid bersebelahan (%d/%d modul terpasang).',
+          Format('Select a module blueprint, then click an adjacent grid slot (%d/%d modules installed).',
             [FSnap.ModuleCount, MAX_STATION_MODULES])
         );
 
@@ -1144,11 +1144,11 @@ begin
 
     mdkResearch:
       begin
-        FModalDrawer.HeaderText  := 'EKSPERIMEN RISET ORBITAL';
+        FModalDrawer.HeaderText  := 'ORBITAL RESEARCH EXPERIMENTS';
         FModalDrawer.AccentColor := DARK_COL_ACCENT_CYAN;
         SetLabelFast(
           FLblModalDesc,
-          Format('Selesaikan %d/5 eksperimen dalam 30 hari. Membutuhkan modul SCILAB/BIOLAB aktif & kru.',
+          Format('Complete %d/5 experiments within 30 days. Requires active SCILAB/BIOLAB module & crew.',
             [FSnap.CompletedExperiments])
         );
 
@@ -1162,21 +1162,21 @@ begin
           if P.IsCompleted then
           begin
             FModalRowBars[I].BarColor := DARK_COL_ACCENT_GREEN;
-            FModalRowBtns[I].Caption  := 'SELESAI';
+            FModalRowBtns[I].Caption  := 'COMPLETE';
             FModalRowBtns[I].ButtonStyle := dbsSuccess;
             FModalRowBtns[I].Enabled  := False;
           end
           else if P.IsActive then
           begin
             FModalRowBars[I].BarColor := DARK_COL_ACCENT_CYAN;
-            FModalRowBtns[I].Caption  := 'AKTIF';
+            FModalRowBtns[I].Caption  := 'ACTIVE';
             FModalRowBtns[I].ButtonStyle := dbsPrimary;
             FModalRowBtns[I].Enabled  := True;
           end
           else
           begin
             FModalRowBars[I].BarColor := DARK_COL_ACCENT_BLUE;
-            FModalRowBtns[I].Caption  := 'MULAI';
+            FModalRowBtns[I].Caption  := 'START';
             FModalRowBtns[I].ButtonStyle := dbsDefault;
             FModalRowBtns[I].Enabled  := True;
           end;
@@ -1185,7 +1185,7 @@ begin
 
     mdkCargo:
       begin
-        FModalDrawer.HeaderText  := 'LOGISTIK SUPLAI KARGO';
+        FModalDrawer.HeaderText  := 'CARGO RESUPPLY LOGISTICS';
         if FSnap.CargoDelayPending then
           FModalDrawer.AccentColor := DARK_COL_ACCENT_AMBER
         else
@@ -1193,59 +1193,59 @@ begin
 
         RemHours := Max(0, Round((FSnap.NextCargoArrivalSec - FSnap.SimElapsedSec) / SECONDS_PER_HOUR));
         if FSnap.CargoDelayPending then
-          StatusTxt := 'PENUNDAAN CUACA AKTIF: Pilih jadwal ulang standar (+2 hari) atau roket darurat.'
+          StatusTxt := 'WEATHER DELAY ACTIVE: Choose standard reschedule (+2 days) or emergency launch.'
         else
-          StatusTxt := Format('Suplai kargo otomatis tiba dalam %d jam simulasi (120kg O2, 300L H2O, 500kg Bahan Bakar, 280kg Suku Cadang).',
+          StatusTxt := Format('Automated cargo resupply arrives in %d sim hours (120kg O2, 300L H2O, 500kg Fuel, 280kg Spare Parts).',
             [RemHours]);
         SetLabelFast(FLblModalDesc, StatusTxt);
 
-        FModalRowBtns[0].Caption     := 'JADWAL ULANG KARGO STANDAR (+2 HARI, 1200 KG)';
+        FModalRowBtns[0].Caption     := 'RESCHEDULE STANDARD CARGO (+2 DAYS, 1200 KG)';
         FModalRowBtns[0].ButtonStyle := dbsPrimary;
         FModalRowBtns[0].Enabled     := FSnap.CargoDelayPending;
 
-        FModalRowBtns[1].Caption     := 'PELUNCURAN DARURAT (+1 HARI, 750 KG, -40 SKOR)';
+        FModalRowBtns[1].Caption     := 'EMERGENCY LAUNCH (+1 DAY, 750 KG, -40 SCORE)';
         FModalRowBtns[1].ButtonStyle := dbsWarning;
         FModalRowBtns[1].Enabled     := FSnap.CargoDelayPending;
 
-        FModalRowBtns[2].Caption     := 'KONFIRMASI TRANSFER KARGO SEKARANG';
+        FModalRowBtns[2].Caption     := 'CONFIRM CARGO TRANSFER NOW';
         FModalRowBtns[2].ButtonStyle := dbsSuccess;
         FModalRowBtns[2].Enabled     := (FSnap.SimElapsedSec >= FSnap.NextCargoArrivalSec);
       end;
 
     mdkMissionOps:
       begin
-        FModalDrawer.HeaderText  := 'OPERASI MISI && PENYIMPANAN';
+        FModalDrawer.HeaderText  := 'MISSION OPERATIONS && SAVE SLOTS';
         FModalDrawer.AccentColor := DARK_COL_ACCENT_BLUE;
-        SetLabelFast(FLblModalDesc, 'Mulai skenario orbit baru, kelola slot simpan SQLite, atau atur audio.');
+        SetLabelFast(FLblModalDesc, 'Start a new orbital scenario, manage SQLite save slots, or toggle audio.');
 
-        FModalRowBtns[0].Caption := 'MISI BARU: ORBIT LEO NOMINAL (420 KM)';
+        FModalRowBtns[0].Caption := 'NEW MISSION: NOMINAL LEO ORBIT (420 KM)';
         FModalRowBtns[0].ButtonStyle := dbsPrimary;
         FModalRowBtns[0].Enabled := True;
 
-        FModalRowBtns[1].Caption := 'MISI BARU: SABUK SERPIHAN (RISIKO TINGGI)';
+        FModalRowBtns[1].Caption := 'NEW MISSION: DEBRIS BELT (HIGH RISK)';
         FModalRowBtns[1].ButtonStyle := dbsWarning;
         FModalRowBtns[1].Enabled := True;
 
-        FModalRowBtns[2].Caption := 'MISI BARU: MAKSIMUM SURYA (BADAI RADIASI)';
+        FModalRowBtns[2].Caption := 'NEW MISSION: SOLAR MAXIMUM (RADIATION STORMS)';
         FModalRowBtns[2].ButtonStyle := dbsWarning;
         FModalRowBtns[2].Enabled := True;
 
-        FModalRowBtns[3].Caption := 'MISI BARU: ORBIT RENDAH (365 KM HAMBATAN TINGGI)';
+        FModalRowBtns[3].Caption := 'NEW MISSION: LOW ORBIT (365 KM HIGH DRAG)';
         FModalRowBtns[3].ButtonStyle := dbsDanger;
         FModalRowBtns[3].Enabled := True;
 
-        FModalRowBtns[4].Caption := 'SIMPAN CEPAT KE SLOT 1 (F5)';
+        FModalRowBtns[4].Caption := 'QUICK SAVE TO SLOT 1 (F5)';
         FModalRowBtns[4].ButtonStyle := dbsSuccess;
         FModalRowBtns[4].Enabled := True;
 
-        FModalRowBtns[5].Caption := 'MUAT CEPAT DARI SLOT 1 (F9)';
+        FModalRowBtns[5].Caption := 'QUICK LOAD FROM SLOT 1 (F9)';
         FModalRowBtns[5].ButtonStyle := dbsDefault;
         FModalRowBtns[5].Enabled := True;
 
         if FAudioMuted then
-          FModalRowBtns[6].Caption := 'AUDIO SISTEM: BISU (KLIK UNTUK AKTIFKAN)'
+          FModalRowBtns[6].Caption := 'SYSTEM AUDIO: MUTED (CLICK TO UNMUTE)'
         else
-          FModalRowBtns[6].Caption := 'AUDIO SISTEM: AKTIF (KLIK UNTUK BISUKAN)';
+          FModalRowBtns[6].Caption := 'SYSTEM AUDIO: ACTIVE (CLICK TO MUTE)';
         FModalRowBtns[6].ButtonStyle := dbsDefault;
         FModalRowBtns[6].Enabled := True;
       end;
@@ -1255,41 +1255,41 @@ begin
         case FSnap.MissionState of
           msVictory:
             begin
-              FModalDrawer.HeaderText  := 'KONTRAK 30 HARI BERHASIL';
+              FModalDrawer.HeaderText  := '30-DAY CONTRACT COMPLETED';
               FModalDrawer.AccentColor := DARK_COL_ACCENT_GREEN;
               SetLabelFast(
                 FLblModalDesc,
-                Format('Misi selesai! %d/5 eksperimen tuntas dengan Indeks Keamanan %.1f%% dan Skor %d.',
+                Format('Mission accomplished! %d/5 experiments completed with %.1f%% Safety Index and %d Score.',
                   [FSnap.CompletedExperiments, FSnap.SafetyIndexPct, FSnap.MissionScore])
               );
             end;
           msGameOverDecompression:
             begin
-              FModalDrawer.HeaderText  := 'MISI GAGAL - DEKOMPRESI';
+              FModalDrawer.HeaderText  := 'MISSION FAILED - DECOMPRESSION';
               FModalDrawer.AccentColor := DARK_COL_ACCENT_RED;
-              SetLabelFast(FLblModalDesc, 'Kehilangan tekanan kabin / sistem pendukung kehidupan melebihi batas keselamatan kru.');
+              SetLabelFast(FLblModalDesc, 'Cabin pressure / life support loss exceeded crew safety limits.');
             end;
           msGameOverLifeSupport:
             begin
-              FModalDrawer.HeaderText  := 'MISI GAGAL - HILANG HABITABILITAS';
+              FModalDrawer.HeaderText  := 'MISSION FAILED - HABITABILITY LOSS';
               FModalDrawer.AccentColor := DARK_COL_ACCENT_RED;
-              SetLabelFast(FLblModalDesc, 'Pemadaman daya berkepanjangan atau suhu ekstrem membuat HELIOS-IV tidak layak huni.');
+              SetLabelFast(FLblModalDesc, 'Extended power blackout or extreme temperatures rendered HELIOS-IV uninhabitable.');
             end;
         else
-          FModalDrawer.HeaderText  := 'MISI GAGAL - PELURUHAN ORBIT';
+          FModalDrawer.HeaderText  := 'MISSION FAILED - ORBITAL DECAY';
           FModalDrawer.AccentColor := DARK_COL_ACCENT_RED;
-          SetLabelFast(FLblModalDesc, 'HELIOS-IV jatuh di bawah ketinggian deorbit kritis atau gagal memenuhi target kontrak 30 hari.');
+          SetLabelFast(FLblModalDesc, 'HELIOS-IV fell below critical deorbit altitude or failed to meet 30-day contract targets.');
         end;
 
-        FModalRowBtns[0].Caption     := 'LANJUTKAN DALAM MODE OPERASI TANPA BATAS';
+        FModalRowBtns[0].Caption     := 'CONTINUE IN ENDLESS OPERATIONS MODE';
         FModalRowBtns[0].ButtonStyle := dbsSuccess;
         FModalRowBtns[0].Enabled     := (FSnap.MissionState = msVictory);
 
-        FModalRowBtns[1].Caption     := 'MULAI MISI NOMINAL BARU';
+        FModalRowBtns[1].Caption     := 'START NEW NOMINAL MISSION';
         FModalRowBtns[1].ButtonStyle := dbsPrimary;
         FModalRowBtns[1].Enabled     := True;
 
-        FModalRowBtns[2].Caption     := 'MUAT SIMPANAN TERAKHIR (SLOT 1)';
+        FModalRowBtns[2].Caption     := 'LOAD LAST SAVE (SLOT 1)';
         FModalRowBtns[2].ButtonStyle := dbsDefault;
         FModalRowBtns[2].Enabled     := True;
       end;
@@ -1377,7 +1377,7 @@ begin
     FillChar(Notice, SizeOf(Notice), 0);
     Notice.SimTimeLabel := ShortString('[' + Pad2Int(FSnap.SimHour) + ':' + Pad2Int(FSnap.SimMinute) + ':00]');
     Notice.Severity     := asSystem;
-    Notice.MessageText  := ShortString(Format('SISTEM: Misi disimpan ke Slot %d (%s).', [ASlotID, ASlotName]));
+    Notice.MessageText  := ShortString(Format('SYSTEM: Mission saved to Slot %d (%s).', [ASlotID, ASlotName]));
     if FLogCtrl <> nil then
       FLogCtrl.AppendEntry(Notice);
   end;
@@ -1553,7 +1553,7 @@ begin
             end;
           4:
             begin
-              ExecuteQuickSave(1, 'Simpan Cepat');
+              ExecuteQuickSave(1, 'Quick Save');
               CloseModalDrawer;
             end;
           5:
@@ -1670,7 +1670,7 @@ begin
 
     VK_F5:
       begin
-        ExecuteQuickSave(1, 'Simpan Cepat F5');
+        ExecuteQuickSave(1, 'Quick Save F5');
         Key := 0;
       end;
 

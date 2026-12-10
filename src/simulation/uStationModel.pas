@@ -19,9 +19,9 @@ type
   { TStationModel
     Central graph coordinator for HELIOS-IV.
     Owns all installed modules, inter-module bulkheads, and crew entities in
-    flat fixed-capacity arrays (zero per-tick heap allocations on Win32).
+    flat fixed-capacity arrays (zero per-tick heap allocations).
     Provides zero-allocation BFS pathfinding, pressurized zone grouping,
-    and station-wide shared resource pool management. }
+    topology integrity enforcement, and shared resource pool management. }
   TStationModel = class
   private
     FModules: array[0..MAX_STATION_MODULES - 1] of TModuleEntity;
@@ -42,6 +42,7 @@ type
     function GetBulkheadPtr(AIndex: Integer): PBulkheadStateRec; inline;
     function GetCrew(AIndex: Integer): TCrewEntity; inline;
     function AreGridAdjacent(AX1, AY1, AX2, AY2: Integer): Boolean; inline;
+    function IsValidPositive(AVal: Double): Boolean; inline;
     procedure IncrementTopologyVersion; inline;
   public
     constructor Create;
@@ -56,7 +57,7 @@ type
       const ABalancing: TBalancingConfig
     );
 
-    // Reconstructs runtime entities from a persisted TSimSnapshot.
+    // Reconstructs runtime entities from a persisted TSimSnapshot with full validation.
     procedure LoadFromSnapshot(
       const ASnap: TSimSnapshot;
       const ACatalog: TModuleCatalogArray
@@ -68,7 +69,13 @@ type
     // -------------------------------------------------------------------------
     // Module Management & Lookup
     // -------------------------------------------------------------------------
+    function CountModulesOfType(AModuleType: TModuleType): Integer;
     function CanPlaceModuleAt(AGridX, AGridY: Integer): Boolean;
+    function CanInstallModule(
+      AModuleType: TModuleType;
+      AGridX, AGridY: Integer;
+      const ACatalog: TModuleCatalogArray
+    ): Boolean;
     function AddModule(
       AModuleType: TModuleType;
       AGridX, AGridY: Integer;
@@ -242,6 +249,11 @@ begin
   Result := (Abs(AX1 - AX2) + Abs(AY1 - AY2)) = 1;
 end;
 
+function TStationModel.IsValidPositive(AVal: Double): Boolean;
+begin
+  Result := (not IsNan(AVal)) and (not IsInfinite(AVal)) and (AVal > 0.0);
+end;
+
 procedure TStationModel.IncrementTopologyVersion;
 begin
   Inc(FTopologyVersion);
@@ -278,22 +290,35 @@ procedure TStationModel.LoadFromSnapshot(
   const ACatalog: TModuleCatalogArray
 );
 var
-  I, MaxUID, MaxBID, MaxCID: Integer;
-  ModEnt, StartMod: TModuleEntity;
+  I, MaxUID, MaxBID, MaxCID, SafeModUID: Integer;
+  ModEnt, ModA, ModB, StartMod: TModuleEntity;
   CrewEnt: TCrewEntity;
+  CrewRec: TCrewStateRec;
+  BHRec: TBulkheadStateRec;
   StartPos: TVec2f;
   DefaultBalancing: TBalancingConfig;
 begin
   Clear;
   FillChar(DefaultBalancing, SizeOf(DefaultBalancing), 0);
-  DefaultBalancing.CabinTempInitialC := DEF_CABIN_TEMP_INIT_C;
-  DefaultBalancing.PressureInitialKpa := DEF_PRESSURE_INIT_KPA;
+  DefaultBalancing.CabinTempInitialC   := DEF_CABIN_TEMP_INIT_C;
+  DefaultBalancing.PressureInitialKpa  := DEF_PRESSURE_INIT_KPA;
   DefaultBalancing.O2PartialInitialKpa := DEF_O2_PARTIAL_INIT_KPA;
-  DefaultBalancing.CO2InitialPpm := DEF_CO2_INIT_PPM;
+  DefaultBalancing.CO2InitialPpm       := DEF_CO2_INIT_PPM;
 
+  // 1. Load modules with enum, UID uniqueness, and grid uniqueness validation
   MaxUID := 0;
   for I := 0 to Min(ASnap.ModuleCount, MAX_STATION_MODULES) - 1 do
   begin
+    if (Ord(ASnap.Modules[I].ModuleType) < Ord(Low(TModuleType))) or
+       (Ord(ASnap.Modules[I].ModuleType) > Ord(High(TModuleType))) then
+      Continue;
+
+    if (ASnap.Modules[I].UID <= 0) or (FindModuleByUID(ASnap.Modules[I].UID) <> nil) then
+      Continue;
+
+    if FindModuleAtGrid(ASnap.Modules[I].GridX, ASnap.Modules[I].GridY) <> nil then
+      Continue;
+
     ModEnt := TModuleEntity.Create(
       ASnap.Modules[I].UID,
       ACatalog[ASnap.Modules[I].ModuleType],
@@ -310,33 +335,73 @@ begin
   end;
   FNextModuleUID := MaxUID + 1;
 
+  // 2. Load bulkheads with endpoint existence & pressurization interlock validation
   MaxBID := 0;
   for I := 0 to Min(ASnap.BulkheadCount, MAX_BULKHEADS) - 1 do
   begin
-    FBulkheads[FBulkheadCount] := ASnap.Bulkheads[I];
-    if FBulkheads[FBulkheadCount].BulkheadID > MaxBID then
-      MaxBID := FBulkheads[FBulkheadCount].BulkheadID;
+    BHRec := ASnap.Bulkheads[I];
+    if (BHRec.BulkheadID <= 0) or (BHRec.ModuleAUID = BHRec.ModuleBUID) then
+      Continue;
+
+    ModA := FindModuleByUID(BHRec.ModuleAUID);
+    ModB := FindModuleByUID(BHRec.ModuleBUID);
+    if (ModA = nil) or (ModB = nil) then
+      Continue;
+
+    if FindBulkheadIndexBetween(BHRec.ModuleAUID, BHRec.ModuleBUID) >= 0 then
+      Continue;
+
+    // Enforce safety interlock: never allow open bulkhead into unpressurized truss
+    if (not ModA.IsPressurized) or (not ModB.IsPressurized) then
+      BHRec.IsOpen := False;
+
+    if IsNan(BHRec.SealIntegrityPct) or IsInfinite(BHRec.SealIntegrityPct) then
+      BHRec.SealIntegrityPct := 100.0
+    else
+      BHRec.SealIntegrityPct := EnsureRange(BHRec.SealIntegrityPct, 0.0, 100.0);
+
+    FBulkheads[FBulkheadCount] := BHRec;
+    if BHRec.BulkheadID > MaxBID then
+      MaxBID := BHRec.BulkheadID;
     Inc(FBulkheadCount);
   end;
   FNextBulkheadID := MaxBID + 1;
 
+  // 3. Load crew with guaranteed valid module placement
+  SafeModUID := FindRadiationShelterUID;
   MaxCID := 0;
   for I := 0 to Min(ASnap.CrewCount, MAX_CREW_MEMBERS) - 1 do
   begin
-    StartMod := FindModuleByUID(ASnap.Crew[I].CurrentModuleUID);
+    CrewRec := ASnap.Crew[I];
+    StartMod := FindModuleByUID(CrewRec.CurrentModuleUID);
+    if (StartMod = nil) and (SafeModUID > 0) then
+    begin
+      CrewRec.CurrentModuleUID := SafeModUID;
+      StartMod := FindModuleByUID(SafeModUID);
+    end;
+
+    if (CrewRec.TargetModuleUID > 0) and (FindModuleByUID(CrewRec.TargetModuleUID) = nil) then
+    begin
+      CrewRec.TargetModuleUID := 0;
+      CrewRec.TaskType := ctIdle;
+    end;
+
     if StartMod <> nil then
       StartPos := StartMod.GetWorldCenter
     else
       StartPos := Vec2f(0.0, 0.0);
 
+    if CrewRec.CrewID <= 0 then
+      CrewRec.CrewID := MaxCID + 1;
+
     CrewEnt := TCrewEntity.Create(
-      ASnap.Crew[I].CrewID,
-      string(ASnap.Crew[I].CrewName),
-      string(ASnap.Crew[I].Specialty),
-      ASnap.Crew[I].CurrentModuleUID,
+      CrewRec.CrewID,
+      string(CrewRec.CrewName),
+      string(CrewRec.Specialty),
+      CrewRec.CurrentModuleUID,
       StartPos
     );
-    CrewEnt.LoadFromState(ASnap.Crew[I], StartPos);
+    CrewEnt.LoadFromState(CrewRec, StartPos);
     FCrew[FCrewCount] := CrewEnt;
     Inc(FCrewCount);
 
@@ -391,12 +456,25 @@ begin
     FCrew[I].ExportState(ASnap.Crew[I]);
 end;
 
+function TStationModel.CountModulesOfType(AModuleType: TModuleType): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to FModuleCount - 1 do
+    if FModules[I].ModuleType = AModuleType then
+      Inc(Result);
+end;
+
 function TStationModel.CanPlaceModuleAt(AGridX, AGridY: Integer): Boolean;
 var
   I: Integer;
   HasNeighbor: Boolean;
 begin
   if FModuleCount >= MAX_STATION_MODULES then
+    Exit(False);
+
+  if (Abs(AGridX) > LIMIT_GRID_COORD_ABS) or (Abs(AGridY) > LIMIT_GRID_COORD_ABS) then
     Exit(False);
 
   if FModuleCount = 0 then
@@ -415,6 +493,24 @@ begin
   Result := HasNeighbor;
 end;
 
+function TStationModel.CanInstallModule(
+  AModuleType: TModuleType;
+  AGridX, AGridY: Integer;
+  const ACatalog: TModuleCatalogArray
+): Boolean;
+var
+  MaxAllowed: Integer;
+begin
+  if not CanPlaceModuleAt(AGridX, AGridY) then
+    Exit(False);
+
+  MaxAllowed := ACatalog[AModuleType].MaxCount;
+  if MaxAllowed <= 0 then
+    MaxAllowed := 1;
+
+  Result := CountModulesOfType(AModuleType) < MaxAllowed;
+end;
+
 function TStationModel.AddModule(
   AModuleType: TModuleType;
   AGridX, AGridY: Integer;
@@ -427,7 +523,7 @@ var
   DefaultOpen: Boolean;
 begin
   Result := nil;
-  if not CanPlaceModuleAt(AGridX, AGridY) then
+  if not CanInstallModule(AModuleType, AGridX, AGridY, ACatalog) then
     Exit;
 
   NewUID := FNextModuleUID;
@@ -535,12 +631,23 @@ end;
 function TStationModel.AddBulkhead(AModAUID, AModBUID: Integer; AIsOpen: Boolean): Integer;
 var
   Idx: Integer;
+  ModA, ModB: TModuleEntity;
 begin
-  if (AModAUID = AModBUID) or (FBulkheadCount >= MAX_BULKHEADS) then
+  if (AModAUID <= 0) or (AModBUID <= 0) or (AModAUID = AModBUID) or
+     (FBulkheadCount >= MAX_BULKHEADS) then
     Exit(-1);
 
   if FindBulkheadIndexBetween(AModAUID, AModBUID) >= 0 then
     Exit(-1);
+
+  ModA := FindModuleByUID(AModAUID);
+  ModB := FindModuleByUID(AModBUID);
+  if (ModA = nil) or (ModB = nil) then
+    Exit(-1);
+
+  // Safety interlock: force closed if either side is unpressurized
+  if AIsOpen and ((not ModA.IsPressurized) or (not ModB.IsPressurized)) then
+    AIsOpen := False;
 
   Idx := FBulkheadCount;
   FBulkheads[Idx].BulkheadID       := FNextBulkheadID;
@@ -833,7 +940,7 @@ begin
       Continue;
     if AIsEVA and (not Cand.CanPerformEVA(ASolarStormActive, ABalancing)) then
       Continue;
-    // Skip crew already repairing a different module unless none else exist
+    // Reuse crew already assigned to repair this exact module
     if (Cand.TaskType in [ctRepairInternal, ctRepairEVA]) and
        (Cand.TargetModuleUID = ATargetModuleUID) then
       Exit(Cand);
@@ -1010,8 +1117,11 @@ var
   I: Integer;
   Remaining, Added: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   for I := 0 to FModuleCount - 1 do
   begin
     if Remaining <= 1e-9 then
@@ -1027,8 +1137,11 @@ var
   I: Integer;
   Remaining, Taken: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   // Drain expansion/storage tanks first (reverse order) to preserve CORE reserve
   for I := FModuleCount - 1 downto 0 do
   begin
@@ -1045,8 +1158,11 @@ var
   I: Integer;
   Remaining, Added: Double;
 begin
-  Remaining := AAmountL;
   Result := 0.0;
+  if not IsValidPositive(AAmountL) then
+    Exit;
+
+  Remaining := AAmountL;
   for I := 0 to FModuleCount - 1 do
   begin
     if Remaining <= 1e-9 then
@@ -1062,8 +1178,11 @@ var
   I: Integer;
   Remaining, Taken: Double;
 begin
-  Remaining := AAmountL;
   Result := 0.0;
+  if not IsValidPositive(AAmountL) then
+    Exit;
+
+  Remaining := AAmountL;
   for I := FModuleCount - 1 downto 0 do
   begin
     if Remaining <= 1e-9 then
@@ -1079,8 +1198,11 @@ var
   I: Integer;
   Remaining, Added: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   for I := 0 to FModuleCount - 1 do
   begin
     if Remaining <= 1e-9 then
@@ -1096,8 +1218,11 @@ var
   I: Integer;
   Remaining, Taken: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   for I := FModuleCount - 1 downto 0 do
   begin
     if Remaining <= 1e-9 then
@@ -1113,8 +1238,11 @@ var
   I: Integer;
   Remaining, Added: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   for I := 0 to FModuleCount - 1 do
   begin
     if Remaining <= 1e-9 then
@@ -1130,8 +1258,11 @@ var
   I: Integer;
   Remaining, Taken: Double;
 begin
-  Remaining := AAmountKg;
   Result := 0.0;
+  if not IsValidPositive(AAmountKg) then
+    Exit;
+
+  Remaining := AAmountKg;
   for I := FModuleCount - 1 downto 0 do
   begin
     if Remaining <= 1e-9 then
@@ -1151,4 +1282,3 @@ begin
 end;
 
 end.
-

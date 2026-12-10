@@ -23,10 +23,9 @@ type
 
   { TTelemetryChartRenderer
     High-efficiency, zero-allocation Win32 GDI telemetry trend chart renderer
-    for HELIOS-IV (90-minute orbital window).
-    Uses dirty-tracked DIB caching keyed by (TelemetryVersion, Mode, Size) so
-    idle frames present via a single BitBlt, with zero per-frame heap churn
-    and flicker-free optional hover crosshair inspection. }
+    for HELIOS-IV. Uses dirty-tracked DIB caching keyed by (TelemetryVersion,
+    Mode, Size), subtle tinted area fills beneath trend curves, endpoint glow
+    dots, and flicker-free hover crosshair inspection. }
   TTelemetryChartRenderer = class
   private
     FWidth: Integer;
@@ -44,6 +43,7 @@ type
     // Pre-allocated point buffers (zero per-frame heap allocation)
     FPointsA: array[0..MAX_TELEMETRY_SAMPLES - 1] of TPoint;
     FPointsB: array[0..MAX_TELEMETRY_SAMPLES - 1] of TPoint;
+    FPolyBuf: array[0..MAX_TELEMETRY_SAMPLES + 1] of TPoint;
     FSampleCache: array[0..MAX_TELEMETRY_SAMPLES - 1] of TTelemetrySampleRec;
     FSampleCount: Integer;
 
@@ -68,10 +68,12 @@ type
     FBrushBg: HBRUSH;
     FBrushPlotBg: HBRUSH;
     FBrushTooltipBg: HBRUSH;
-    FBrushSwatchGen: HBRUSH;
-    FBrushSwatchLoad: HBRUSH;
-    FBrushSwatchTemp: HBRUSH;
-    FBrushSwatchO2: HBRUSH;
+    FBrushAreaGen: HBRUSH;
+    FBrushAreaTemp: HBRUSH;
+    FBrushAreaO2: HBRUSH;
+    FBrushDotGen: HBRUSH;
+    FBrushDotTemp: HBRUSH;
+    FBrushDotO2: HBRUSH;
 
     FFontHeader: HFONT;
     FFontAxis: HFONT;
@@ -99,11 +101,29 @@ type
       AFont: HFONT;
       AColor: COLORREF
     ); inline;
+    procedure DrawTextCentered(
+      ADC: HDC;
+      ACenterX, AY: Integer;
+      const AText: ShortString;
+      AFont: HFONT;
+      AColor: COLORREF
+    ); inline;
+    procedure FillAreaUnderStrip(
+      ADC: HDC;
+      const APts: array of TPoint;
+      ACount, ABottomY: Integer;
+      AFillBrush: HBRUSH
+    );
     procedure StrokePointStrip(
       ADC: HDC;
       const APts: array of TPoint;
       ACount: Integer;
       APen: HPEN
+    ); inline;
+    procedure DrawEndDot(
+      ADC: HDC;
+      AX, AY: Integer;
+      ADotBrush: HBRUSH
     ); inline;
     procedure DrawHorizontalRule(
       ADC: HDC;
@@ -116,23 +136,22 @@ type
       const ATitle: ShortString;
       const ALatestLabel: ShortString;
       ALatestColor: COLORREF;
+      AShowTimeAxis: Boolean;
       out APlotRect: TRect
     );
+    procedure DrawPlotGrid(ADC: HDC; const APlotRect: TRect);
 
-    procedure RenderPowerPanel(ADC: HDC; const APanelRect: TRect);
-    procedure RenderThermalPanel(ADC: HDC; const APanelRect: TRect);
-    procedure RenderOxygenPanel(ADC: HDC; const APanelRect: TRect);
+    procedure RenderPowerPanel(ADC: HDC; const APanelRect: TRect; AShowTimeAxis: Boolean);
+    procedure RenderThermalPanel(ADC: HDC; const APanelRect: TRect; AShowTimeAxis: Boolean);
+    procedure RenderOxygenPanel(ADC: HDC; const APanelRect: TRect; AShowTimeAxis: Boolean);
     procedure RebuildCache(const ASnap: TSimSnapshot; AMode: TTelemetryChartMode);
     procedure DrawHoverOverlay(ADC: HDC; AHoverX: Integer; AMode: TTelemetryChartMode);
   public
     constructor Create;
     destructor Destroy; override;
 
-    // Forces chart cache redraw on the next RenderChart call.
     procedure Invalidate; inline;
 
-    // Renders telemetry chart directly to a Win32 device context.
-    // Pass AHoverX >= 0 to render a live cursor crosshair and value readout.
     procedure RenderChart(
       ATargetDC: HDC;
       AWidth, AHeight: Integer;
@@ -141,7 +160,6 @@ type
       AHoverX: Integer = -1
     );
 
-    // Convenience LCL TCanvas wrapper.
     procedure RenderToCanvas(
       ACanvas: TCanvas;
       AWidth, AHeight: Integer;
@@ -150,7 +168,6 @@ type
       AHoverX: Integer = -1
     ); inline;
 
-    // Maps a screen X coordinate inside the chart back to the nearest sample.
     function HitTestSample(
       AHoverX: Integer;
       out ASample: TTelemetrySampleRec
@@ -164,12 +181,12 @@ implementation
 const
   CLEARTYPE_QUALITY  = 5;
   PAD_OUTER          = 6;
-  PANEL_GAP          = 6;
-  PANEL_HEADER_H     = 18;
-  AXIS_LEFT_W        = 38;
-  AXIS_RIGHT_W       = 8;
+  PANEL_GAP          = 5;
+  PANEL_HEADER_H     = 17;
+  AXIS_LEFT_W        = 10;
+  AXIS_RIGHT_W       = 10;
   AXIS_BOTTOM_H      = 14;
-  GRID_H_DIVS        = 3;
+  GRID_H_DIVS        = 2;
   GRID_V_DIVS        = 4;
   MIN_POWER_CEIL_KW  = 30.0;
   MIN_TEMP_CEIL_C    = 50.0;
@@ -200,26 +217,27 @@ begin
     Result := AV;
 end;
 
-// Zero-allocation fixed-point 1-decimal formatter into ShortString
 procedure FormatFixed1(
   AValue: Double;
+  AShowPlus: Boolean;
   const ASuffix: ShortString;
   out AStr: ShortString
 );
 var
   Scaled, IntPart, FracPart, Tmp, DigCount, I: Integer;
   Buf: array[0..11] of AnsiChar;
+  Neg: Boolean;
 begin
-  AStr := '';
-  if AValue < 0.0 then
-  begin
-    AStr := '-';
-    AValue := -AValue;
-  end;
-
-  Scaled   := Round(AValue * 10.0);
+  Neg := AValue < 0.0;
+  Scaled   := Round(Abs(AValue) * 10.0);
   IntPart  := Scaled div 10;
   FracPart := Scaled mod 10;
+
+  AStr := '';
+  if Neg then
+    AStr := '-'
+  else if AShowPlus and (Scaled > 0) then
+    AStr := '+';
 
   if IntPart = 0 then
     AStr := AStr + '0'
@@ -238,41 +256,6 @@ begin
   end;
 
   AStr := AStr + '.' + AnsiChar(Ord('0') + FracPart) + ASuffix;
-end;
-
-procedure FormatIntSuffix(
-  AValue: Integer;
-  const ASuffix: ShortString;
-  out AStr: ShortString
-);
-var
-  Tmp, DigCount, I: Integer;
-  Buf: array[0..11] of AnsiChar;
-begin
-  AStr := '';
-  if AValue < 0 then
-  begin
-    AStr := '-';
-    AValue := -AValue;
-  end;
-
-  if AValue = 0 then
-    AStr := AStr + '0'
-  else
-  begin
-    DigCount := 0;
-    Tmp := AValue;
-    while (Tmp > 0) and (DigCount < 10) do
-    begin
-      Buf[DigCount] := AnsiChar(Ord('0') + (Tmp mod 10));
-      Tmp := Tmp div 10;
-      Inc(DigCount);
-    end;
-    for I := DigCount - 1 downto 0 do
-      AStr := AStr + Buf[I];
-  end;
-
-  AStr := AStr + ASuffix;
 end;
 
 procedure FormatClockHHMM(ASimElapsedSec: Double; out AStr: ShortString);
@@ -327,13 +310,15 @@ begin
   FPenThresholdCrit := 0;
   FPenCrosshair     := 0;
 
-  FBrushBg         := 0;
-  FBrushPlotBg     := 0;
-  FBrushTooltipBg  := 0;
-  FBrushSwatchGen  := 0;
-  FBrushSwatchLoad := 0;
-  FBrushSwatchTemp := 0;
-  FBrushSwatchO2   := 0;
+  FBrushBg        := 0;
+  FBrushPlotBg    := 0;
+  FBrushTooltipBg := 0;
+  FBrushAreaGen   := 0;
+  FBrushAreaTemp  := 0;
+  FBrushAreaO2    := 0;
+  FBrushDotGen    := 0;
+  FBrushDotTemp   := 0;
+  FBrushDotO2     := 0;
 
   FFontHeader := 0;
   FFontAxis   := 0;
@@ -354,27 +339,29 @@ end;
 
 procedure TTelemetryChartRenderer.CreateGDIResources;
 begin
-  FPenBorder        := CreatePen(PS_SOLID, 1, MakeColorRef(34, 52, 76));
-  FPenGrid          := CreatePen(PS_SOLID, 1, MakeColorRef(20, 34, 50));
-  FPenAxis          := CreatePen(PS_SOLID, 1, MakeColorRef(46, 72, 102));
-  FPenPowerGen      := CreatePen(PS_SOLID, 2, MakeColorRef(64, 230, 146));
-  FPenPowerLoad     := CreatePen(PS_SOLID, 2, MakeColorRef(255, 196, 56));
-  FPenTemp          := CreatePen(PS_SOLID, 2, MakeColorRef(255, 118, 66));
-  FPenOxygen        := CreatePen(PS_SOLID, 2, MakeColorRef(76, 212, 255));
-  FPenThresholdWarn := CreatePen(PS_DOT,   1, MakeColorRef(186, 144, 42));
-  FPenThresholdCrit := CreatePen(PS_DOT,   1, MakeColorRef(196, 56, 62));
+  FPenBorder        := CreatePen(PS_SOLID, 1, MakeColorRef(30, 46, 68));
+  FPenGrid          := CreatePen(PS_SOLID, 1, MakeColorRef(22, 36, 54));
+  FPenAxis          := CreatePen(PS_SOLID, 1, MakeColorRef(42, 66, 94));
+  FPenPowerGen      := CreatePen(PS_SOLID, 2, MakeColorRef(56, 214, 245));
+  FPenPowerLoad     := CreatePen(PS_SOLID, 2, MakeColorRef(245, 168, 52));
+  FPenTemp          := CreatePen(PS_SOLID, 2, MakeColorRef(245, 162, 54));
+  FPenOxygen        := CreatePen(PS_SOLID, 2, MakeColorRef(62, 224, 148));
+  FPenThresholdWarn := CreatePen(PS_DOT,   1, MakeColorRef(156, 120, 38));
+  FPenThresholdCrit := CreatePen(PS_DOT,   1, MakeColorRef(176, 52, 58));
   FPenCrosshair     := CreatePen(PS_SOLID, 1, MakeColorRef(140, 196, 236));
 
-  FBrushBg         := CreateSolidBrush(MakeColorRef(10, 16, 26));
-  FBrushPlotBg     := CreateSolidBrush(MakeColorRef(14, 22, 34));
-  FBrushTooltipBg  := CreateSolidBrush(MakeColorRef(18, 30, 46));
-  FBrushSwatchGen  := CreateSolidBrush(MakeColorRef(64, 230, 146));
-  FBrushSwatchLoad := CreateSolidBrush(MakeColorRef(255, 196, 56));
-  FBrushSwatchTemp := CreateSolidBrush(MakeColorRef(255, 118, 66));
-  FBrushSwatchO2   := CreateSolidBrush(MakeColorRef(76, 212, 255));
+  FBrushBg        := CreateSolidBrush(MakeColorRef(11, 18, 28));
+  FBrushPlotBg    := CreateSolidBrush(MakeColorRef(14, 23, 35));
+  FBrushTooltipBg := CreateSolidBrush(MakeColorRef(18, 30, 46));
+  FBrushAreaGen   := CreateSolidBrush(MakeColorRef(18, 46, 64));
+  FBrushAreaTemp  := CreateSolidBrush(MakeColorRef(48, 34, 20));
+  FBrushAreaO2    := CreateSolidBrush(MakeColorRef(16, 48, 38));
+  FBrushDotGen    := CreateSolidBrush(MakeColorRef(92, 232, 255));
+  FBrushDotTemp   := CreateSolidBrush(MakeColorRef(255, 188, 76));
+  FBrushDotO2     := CreateSolidBrush(MakeColorRef(96, 245, 174));
 
   FFontHeader := CreateFontA(
-    -11, 0, 0, 0, FW_BOLD, 0, 0, 0,
+    -11, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_PITCH or FF_SWISS, 'Segoe UI'
   );
@@ -403,13 +390,15 @@ begin
   if FPenThresholdCrit <> 0 then begin DeleteObject(FPenThresholdCrit); FPenThresholdCrit := 0; end;
   if FPenCrosshair <> 0     then begin DeleteObject(FPenCrosshair);     FPenCrosshair := 0;     end;
 
-  if FBrushBg <> 0         then begin DeleteObject(FBrushBg);         FBrushBg := 0;         end;
-  if FBrushPlotBg <> 0     then begin DeleteObject(FBrushPlotBg);     FBrushPlotBg := 0;     end;
-  if FBrushTooltipBg <> 0  then begin DeleteObject(FBrushTooltipBg);  FBrushTooltipBg := 0;  end;
-  if FBrushSwatchGen <> 0  then begin DeleteObject(FBrushSwatchGen);  FBrushSwatchGen := 0;  end;
-  if FBrushSwatchLoad <> 0 then begin DeleteObject(FBrushSwatchLoad); FBrushSwatchLoad := 0; end;
-  if FBrushSwatchTemp <> 0 then begin DeleteObject(FBrushSwatchTemp); FBrushSwatchTemp := 0; end;
-  if FBrushSwatchO2 <> 0   then begin DeleteObject(FBrushSwatchO2);   FBrushSwatchO2 := 0;   end;
+  if FBrushBg <> 0        then begin DeleteObject(FBrushBg);        FBrushBg := 0;        end;
+  if FBrushPlotBg <> 0    then begin DeleteObject(FBrushPlotBg);    FBrushPlotBg := 0;    end;
+  if FBrushTooltipBg <> 0 then begin DeleteObject(FBrushTooltipBg); FBrushTooltipBg := 0; end;
+  if FBrushAreaGen <> 0   then begin DeleteObject(FBrushAreaGen);   FBrushAreaGen := 0;   end;
+  if FBrushAreaTemp <> 0  then begin DeleteObject(FBrushAreaTemp);  FBrushAreaTemp := 0;  end;
+  if FBrushAreaO2 <> 0    then begin DeleteObject(FBrushAreaO2);    FBrushAreaO2 := 0;    end;
+  if FBrushDotGen <> 0    then begin DeleteObject(FBrushDotGen);    FBrushDotGen := 0;    end;
+  if FBrushDotTemp <> 0   then begin DeleteObject(FBrushDotTemp);   FBrushDotTemp := 0;   end;
+  if FBrushDotO2 <> 0     then begin DeleteObject(FBrushDotO2);     FBrushDotO2 := 0;     end;
 
   if FFontHeader <> 0 then begin DeleteObject(FFontHeader); FFontHeader := 0; end;
   if FFontAxis <> 0   then begin DeleteObject(FFontAxis);   FFontAxis := 0;   end;
@@ -498,6 +487,57 @@ begin
   SelectObject(ADC, OldFont);
 end;
 
+procedure TTelemetryChartRenderer.DrawTextCentered(
+  ADC: HDC;
+  ACenterX, AY: Integer;
+  const AText: ShortString;
+  AFont: HFONT;
+  AColor: COLORREF
+);
+var
+  OldFont: HGDIOBJ;
+  Sz: TSize;
+begin
+  if Length(AText) = 0 then
+    Exit;
+
+  OldFont := SelectObject(ADC, AFont);
+  Sz.cx := 0;
+  Sz.cy := 0;
+  Windows.GetTextExtentPoint32A(ADC, @AText[1], Length(AText), Sz);
+  Windows.SetTextColor(ADC, AColor);
+  Windows.TextOutA(ADC, ACenterX - (Sz.cx shr 1), AY, @AText[1], Length(AText));
+  SelectObject(ADC, OldFont);
+end;
+
+procedure TTelemetryChartRenderer.FillAreaUnderStrip(
+  ADC: HDC;
+  const APts: array of TPoint;
+  ACount, ABottomY: Integer;
+  AFillBrush: HBRUSH
+);
+var
+  I: Integer;
+  OldPen, OldBrush: HGDIOBJ;
+begin
+  if ACount < 2 then
+    Exit;
+
+  for I := 0 to ACount - 1 do
+    FPolyBuf[I] := APts[I];
+
+  FPolyBuf[ACount].X     := APts[ACount - 1].X;
+  FPolyBuf[ACount].Y     := ABottomY;
+  FPolyBuf[ACount + 1].X := APts[0].X;
+  FPolyBuf[ACount + 1].Y := ABottomY;
+
+  OldPen   := SelectObject(ADC, GetStockObject(NULL_PEN));
+  OldBrush := SelectObject(ADC, AFillBrush);
+  Windows.Polygon(ADC, @FPolyBuf[0], ACount + 2);
+  SelectObject(ADC, OldBrush);
+  SelectObject(ADC, OldPen);
+end;
+
 procedure TTelemetryChartRenderer.StrokePointStrip(
   ADC: HDC;
   const APts: array of TPoint;
@@ -529,6 +569,21 @@ begin
   end;
 end;
 
+procedure TTelemetryChartRenderer.DrawEndDot(
+  ADC: HDC;
+  AX, AY: Integer;
+  ADotBrush: HBRUSH
+);
+var
+  OldPen, OldBrush: HGDIOBJ;
+begin
+  OldPen   := SelectObject(ADC, GetStockObject(NULL_PEN));
+  OldBrush := SelectObject(ADC, ADotBrush);
+  Windows.Ellipse(ADC, AX - 3, AY - 3, AX + 4, AY + 4);
+  SelectObject(ADC, OldBrush);
+  SelectObject(ADC, OldPen);
+end;
+
 procedure TTelemetryChartRenderer.DrawHorizontalRule(
   ADC: HDC;
   ALeft, ARight, AY: Integer;
@@ -543,44 +598,14 @@ begin
   SelectObject(ADC, OldPen);
 end;
 
-procedure TTelemetryChartRenderer.DrawPanelFrame(
-  ADC: HDC;
-  const APanelRect: TRect;
-  const ATitle: ShortString;
-  const ALatestLabel: ShortString;
-  ALatestColor: COLORREF;
-  out APlotRect: TRect
-);
+procedure TTelemetryChartRenderer.DrawPlotGrid(ADC: HDC; const APlotRect: TRect);
 var
-  OldPen, OldBrush: HGDIOBJ;
+  OldPen: HGDIOBJ;
   I, GX, GY, PlotW, PlotH: Integer;
 begin
-  // Panel outer background & crisp CAD border
-  Windows.FillRect(ADC, APanelRect, FBrushBg);
-  OldPen   := SelectObject(ADC, FPenBorder);
-  OldBrush := SelectObject(ADC, GetStockObject(NULL_BRUSH));
-  Windows.Rectangle(ADC, APanelRect.Left, APanelRect.Top, APanelRect.Right, APanelRect.Bottom);
-  SelectObject(ADC, OldBrush);
-  SelectObject(ADC, OldPen);
-
-  // Header title & live readout on right
-  DrawTextRaw(ADC, APanelRect.Left + 8, APanelRect.Top + 3, ATitle, FFontHeader, MakeColorRef(186, 214, 240));
-  DrawTextRight(ADC, APanelRect.Right - 8, APanelRect.Top + 3, ALatestLabel, FFontValue, ALatestColor);
-
-  // Inner plot area
-  APlotRect.Left   := APanelRect.Left + AXIS_LEFT_W;
-  APlotRect.Top    := APanelRect.Top + PANEL_HEADER_H + 2;
-  APlotRect.Right  := APanelRect.Right - AXIS_RIGHT_W;
-  APlotRect.Bottom := APanelRect.Bottom - AXIS_BOTTOM_H;
-
   PlotW := APlotRect.Right - APlotRect.Left;
   PlotH := APlotRect.Bottom - APlotRect.Top;
-  if (PlotW < 16) or (PlotH < 12) then
-    Exit;
 
-  Windows.FillRect(ADC, APlotRect, FBrushPlotBg);
-
-  // Grid subdivisions
   OldPen := SelectObject(ADC, FPenGrid);
   try
     for I := 1 to GRID_H_DIVS - 1 do
@@ -599,46 +624,99 @@ begin
     SelectObject(ADC, OldPen);
   end;
 
-  // L-shaped axes
   OldPen := SelectObject(ADC, FPenAxis);
   try
-    Windows.MoveToEx(ADC, APlotRect.Left, APlotRect.Top, nil);
-    Windows.LineTo(ADC, APlotRect.Left, APlotRect.Bottom);
+    Windows.MoveToEx(ADC, APlotRect.Left, APlotRect.Bottom, nil);
     Windows.LineTo(ADC, APlotRect.Right, APlotRect.Bottom);
   finally
     SelectObject(ADC, OldPen);
   end;
-
-  // Cache horizontal X span for hover inspection
-  FLastPlotLeft  := APlotRect.Left;
-  FLastPlotRight := APlotRect.Right;
 end;
 
-procedure TTelemetryChartRenderer.RenderPowerPanel(ADC: HDC; const APanelRect: TRect);
+procedure TTelemetryChartRenderer.DrawPanelFrame(
+  ADC: HDC;
+  const APanelRect: TRect;
+  const ATitle: ShortString;
+  const ALatestLabel: ShortString;
+  ALatestColor: COLORREF;
+  AShowTimeAxis: Boolean;
+  out APlotRect: TRect
+);
+var
+  OldPen, OldBrush: HGDIOBJ;
+  PlotW, PlotH, BotPad: Integer;
+begin
+  Windows.FillRect(ADC, APanelRect, FBrushBg);
+  OldPen   := SelectObject(ADC, FPenBorder);
+  OldBrush := SelectObject(ADC, GetStockObject(NULL_BRUSH));
+  Windows.Rectangle(ADC, APanelRect.Left, APanelRect.Top, APanelRect.Right, APanelRect.Bottom);
+  SelectObject(ADC, OldBrush);
+  SelectObject(ADC, OldPen);
+
+  DrawTextRaw(ADC, APanelRect.Left + 8, APanelRect.Top + 2, ATitle, FFontHeader, MakeColorRef(178, 206, 232));
+  DrawTextRight(ADC, APanelRect.Right - 8, APanelRect.Top + 2, ALatestLabel, FFontValue, ALatestColor);
+
+  if AShowTimeAxis then
+    BotPad := AXIS_BOTTOM_H
+  else
+    BotPad := 4;
+
+  APlotRect.Left   := APanelRect.Left + AXIS_LEFT_W;
+  APlotRect.Top    := APanelRect.Top + PANEL_HEADER_H + 1;
+  APlotRect.Right  := APanelRect.Right - AXIS_RIGHT_W;
+  APlotRect.Bottom := APanelRect.Bottom - BotPad;
+
+  PlotW := APlotRect.Right - APlotRect.Left;
+  PlotH := APlotRect.Bottom - APlotRect.Top;
+  if (PlotW < 16) or (PlotH < 10) then
+    Exit;
+
+  Windows.FillRect(ADC, APlotRect, FBrushPlotBg);
+
+  FLastPlotLeft  := APlotRect.Left;
+  FLastPlotRight := APlotRect.Right;
+
+  if AShowTimeAxis then
+  begin
+    DrawTextRaw(ADC, APlotRect.Left, APlotRect.Bottom + 2, '-30m', FFontAxis, MakeColorRef(118, 146, 174));
+    DrawTextCentered(ADC, (APlotRect.Left + APlotRect.Right) shr 1, APlotRect.Bottom + 2, '-15m', FFontAxis, MakeColorRef(118, 146, 174));
+    DrawTextRight(ADC, APlotRect.Right, APlotRect.Bottom + 2, '0m', FFontAxis, MakeColorRef(156, 188, 218));
+  end;
+end;
+
+procedure TTelemetryChartRenderer.RenderPowerPanel(
+  ADC: HDC;
+  const APanelRect: TRect;
+  AShowTimeAxis: Boolean
+);
 var
   PlotRect: TRect;
   I, PlotW, PlotH, XStepDiv: Integer;
   MaxVal, ScaleMax, InvRange: Single;
-  GenStr, LoadStr, HeaderVal, YLbl, TStart, TEnd: ShortString;
-  SwatchRect: TRect;
+  NetKw: Double;
+  HeaderVal: ShortString;
+  ValCol: COLORREF;
 begin
+  ValCol := MakeColorRef(82, 224, 250);
   if FSampleCount > 0 then
   begin
-    FormatFixed1(FSampleCache[FSampleCount - 1].PowerGenKw, '', GenStr);
-    FormatFixed1(FSampleCache[FSampleCount - 1].PowerLoadKw, 'kW', LoadStr);
-    HeaderVal := 'G:' + GenStr + ' / L:' + LoadStr;
+    NetKw := FSampleCache[FSampleCount - 1].PowerGenKw - FSampleCache[FSampleCount - 1].PowerLoadKw;
+    FormatFixed1(NetKw, True, ' kW', HeaderVal);
+    if NetKw < 0.0 then
+      ValCol := MakeColorRef(255, 196, 68)
+    else
+      ValCol := MakeColorRef(82, 224, 250);
   end
   else
     HeaderVal := '-- kW';
 
-  DrawPanelFrame(ADC, APanelRect, 'EPS POWER (GEN / LOAD)', HeaderVal, MakeColorRef(110, 238, 172), PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Solar Gen vs Load', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
-  if (PlotW < 16) or (PlotH < 12) then
+  if (PlotW < 16) or (PlotH < 10) then
     Exit;
 
-  // Auto-scale power Y ceiling to clean 10 kW steps
   MaxVal := MIN_POWER_CEIL_KW;
   for I := 0 to FSampleCount - 1 do
   begin
@@ -650,75 +728,65 @@ begin
   ScaleMax := Ceil(MaxVal / 10.0) * 10.0;
   InvRange := 1.0 / Max(1.0, ScaleMax);
 
-  // Y-axis tick labels
-  FormatIntSuffix(Round(ScaleMax), '', YLbl);
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top - 2, YLbl, FFontAxis, MakeColorRef(132, 160, 188));
-  FormatIntSuffix(Round(ScaleMax * 0.5), '', YLbl);
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top + (PlotH shr 1) - 5, YLbl, FFontAxis, MakeColorRef(112, 140, 168));
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Bottom - 9, '0', FFontAxis, MakeColorRef(112, 140, 168));
-
-  // Inline legend swatches inside top-left of plot
-  SwatchRect := MakeRect(PlotRect.Left + 6, PlotRect.Top + 5, PlotRect.Left + 14, PlotRect.Top + 8);
-  Windows.FillRect(ADC, SwatchRect, FBrushSwatchGen);
-  DrawTextRaw(ADC, PlotRect.Left + 17, PlotRect.Top + 2, 'GEN', FFontAxis, MakeColorRef(140, 230, 178));
-
-  SwatchRect := MakeRect(PlotRect.Left + 46, PlotRect.Top + 5, PlotRect.Left + 54, PlotRect.Top + 8);
-  Windows.FillRect(ADC, SwatchRect, FBrushSwatchLoad);
-  DrawTextRaw(ADC, PlotRect.Left + 57, PlotRect.Top + 2, 'LOAD', FFontAxis, MakeColorRef(255, 210, 108));
-
-  if FSampleCount <= 0 then
-    Exit;
-
-  XStepDiv := Max(1, FSampleCount - 1);
-  for I := 0 to FSampleCount - 1 do
-  begin
-    if FSampleCount = 1 then
-      FPointsA[I].X := PlotRect.Right
-    else
-      FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
-    FPointsB[I].X := FPointsA[I].X;
-
-    FPointsA[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].PowerGenKw * InvRange) * PlotH);
-    FPointsB[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].PowerLoadKw * InvRange) * PlotH);
-  end;
-
-  StrokePointStrip(ADC, FPointsB, FSampleCount, FPenPowerLoad);
-  StrokePointStrip(ADC, FPointsA, FSampleCount, FPenPowerGen);
-
-  // X-axis time span labels
-  FormatClockHHMM(FSampleCache[0].SimElapsedSec, TStart);
-  FormatClockHHMM(FSampleCache[FSampleCount - 1].SimElapsedSec, TEnd);
-  DrawTextRaw(ADC, PlotRect.Left, PlotRect.Bottom + 2, TStart, FFontAxis, MakeColorRef(118, 146, 174));
-  DrawTextRight(ADC, PlotRect.Right, PlotRect.Bottom + 2, TEnd, FFontAxis, MakeColorRef(148, 180, 212));
-end;
-
-procedure TTelemetryChartRenderer.RenderThermalPanel(ADC: HDC; const APanelRect: TRect);
-var
-  PlotRect: TRect;
-  I, PlotW, PlotH, XStepDiv, WarnY, CritY: Integer;
-  MaxVal, ScaleMax, InvRange: Single;
-  HeaderVal, YLbl, TStart, TEnd: ShortString;
-  ValCol: COLORREF;
-begin
-  ValCol := MakeColorRef(255, 168, 108);
   if FSampleCount > 0 then
   begin
-    FormatFixed1(FSampleCache[FSampleCount - 1].MaxTempC, ' C', HeaderVal);
+    XStepDiv := Max(1, FSampleCount - 1);
+    for I := 0 to FSampleCount - 1 do
+    begin
+      if FSampleCount = 1 then
+        FPointsA[I].X := PlotRect.Right - 4
+      else
+        FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
+      FPointsB[I].X := FPointsA[I].X;
+
+      FPointsA[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].PowerGenKw * InvRange) * (PlotH - 3)) - 1;
+      FPointsB[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].PowerLoadKw * InvRange) * (PlotH - 3)) - 1;
+    end;
+
+    FillAreaUnderStrip(ADC, FPointsA, FSampleCount, PlotRect.Bottom, FBrushAreaGen);
+  end;
+
+  DrawPlotGrid(ADC, PlotRect);
+
+  if FSampleCount > 0 then
+  begin
+    StrokePointStrip(ADC, FPointsB, FSampleCount, FPenPowerLoad);
+    StrokePointStrip(ADC, FPointsA, FSampleCount, FPenPowerGen);
+    DrawEndDot(ADC, FPointsA[FSampleCount - 1].X, FPointsA[FSampleCount - 1].Y, FBrushDotGen);
+  end;
+end;
+
+procedure TTelemetryChartRenderer.RenderThermalPanel(
+  ADC: HDC;
+  const APanelRect: TRect;
+  AShowTimeAxis: Boolean
+);
+var
+  PlotRect: TRect;
+  I, PlotW, PlotH, XStepDiv, WarnY: Integer;
+  MaxVal, ScaleMax, InvRange: Single;
+  HeaderVal: ShortString;
+  ValCol: COLORREF;
+begin
+  ValCol := MakeColorRef(255, 178, 72);
+  if FSampleCount > 0 then
+  begin
+    FormatFixed1(FSampleCache[FSampleCount - 1].MaxTempC, False, ' C', HeaderVal);
     if FSampleCache[FSampleCount - 1].MaxTempC >= 38.0 then
       ValCol := MakeColorRef(255, 92, 92)
     else if FSampleCache[FSampleCount - 1].MaxTempC > DEF_CABIN_TEMP_MAX_C then
-      ValCol := MakeColorRef(255, 204, 72)
+      ValCol := MakeColorRef(255, 198, 64)
     else
-      ValCol := MakeColorRef(120, 232, 180);
+      ValCol := MakeColorRef(255, 178, 72);
   end
   else
     HeaderVal := '-- C';
 
-  DrawPanelFrame(ADC, APanelRect, 'ATCS PEAK TEMP (C)', HeaderVal, ValCol, PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Max Temp', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
-  if (PlotW < 16) or (PlotH < 12) then
+  if (PlotW < 16) or (PlotH < 10) then
     Exit;
 
   MaxVal := MIN_TEMP_CEIL_C;
@@ -728,52 +796,49 @@ begin
   ScaleMax := Ceil(MaxVal / 10.0) * 10.0;
   InvRange := 1.0 / Max(1.0, ScaleMax);
 
-  // Y-axis labels
-  FormatIntSuffix(Round(ScaleMax), '', YLbl);
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top - 2, YLbl, FFontAxis, MakeColorRef(132, 160, 188));
-  FormatIntSuffix(Round(ScaleMax * 0.5), '', YLbl);
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top + (PlotH shr 1) - 5, YLbl, FFontAxis, MakeColorRef(112, 140, 168));
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Bottom - 9, '0', FFontAxis, MakeColorRef(112, 140, 168));
-
-  // Nominal upper ceiling (26C) and critical overheat (38C) guide lines
-  WarnY := PlotRect.Bottom - Round(Clamp01(Single(DEF_CABIN_TEMP_MAX_C) * InvRange) * PlotH);
-  CritY := PlotRect.Bottom - Round(Clamp01(38.0 * InvRange) * PlotH);
-  DrawHorizontalRule(ADC, PlotRect.Left + 1, PlotRect.Right - 1, WarnY, FPenThresholdWarn);
-  DrawHorizontalRule(ADC, PlotRect.Left + 1, PlotRect.Right - 1, CritY, FPenThresholdCrit);
-
-  if FSampleCount <= 0 then
-    Exit;
-
-  XStepDiv := Max(1, FSampleCount - 1);
-  for I := 0 to FSampleCount - 1 do
+  if FSampleCount > 0 then
   begin
-    if FSampleCount = 1 then
-      FPointsA[I].X := PlotRect.Right
-    else
-      FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
-    FPointsA[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].MaxTempC * InvRange) * PlotH);
+    XStepDiv := Max(1, FSampleCount - 1);
+    for I := 0 to FSampleCount - 1 do
+    begin
+      if FSampleCount = 1 then
+        FPointsA[I].X := PlotRect.Right - 4
+      else
+        FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
+      FPointsA[I].Y := PlotRect.Bottom - Round(Clamp01(FSampleCache[I].MaxTempC * InvRange) * (PlotH - 3)) - 1;
+    end;
+
+    FillAreaUnderStrip(ADC, FPointsA, FSampleCount, PlotRect.Bottom, FBrushAreaTemp);
   end;
 
-  StrokePointStrip(ADC, FPointsA, FSampleCount, FPenTemp);
+  DrawPlotGrid(ADC, PlotRect);
 
-  FormatClockHHMM(FSampleCache[0].SimElapsedSec, TStart);
-  FormatClockHHMM(FSampleCache[FSampleCount - 1].SimElapsedSec, TEnd);
-  DrawTextRaw(ADC, PlotRect.Left, PlotRect.Bottom + 2, TStart, FFontAxis, MakeColorRef(118, 146, 174));
-  DrawTextRight(ADC, PlotRect.Right, PlotRect.Bottom + 2, TEnd, FFontAxis, MakeColorRef(148, 180, 212));
+  WarnY := PlotRect.Bottom - Round(Clamp01(Single(DEF_CABIN_TEMP_MAX_C) * InvRange) * (PlotH - 3)) - 1;
+  DrawHorizontalRule(ADC, PlotRect.Left + 1, PlotRect.Right - 1, WarnY, FPenThresholdWarn);
+
+  if FSampleCount > 0 then
+  begin
+    StrokePointStrip(ADC, FPointsA, FSampleCount, FPenTemp);
+    DrawEndDot(ADC, FPointsA[FSampleCount - 1].X, FPointsA[FSampleCount - 1].Y, FBrushDotTemp);
+  end;
 end;
 
-procedure TTelemetryChartRenderer.RenderOxygenPanel(ADC: HDC; const APanelRect: TRect);
+procedure TTelemetryChartRenderer.RenderOxygenPanel(
+  ADC: HDC;
+  const APanelRect: TRect;
+  AShowTimeAxis: Boolean
+);
 var
   PlotRect: TRect;
   I, PlotW, PlotH, XStepDiv, WarnY: Integer;
   InvRange, NormY: Single;
-  HeaderVal, TStart, TEnd: ShortString;
+  HeaderVal: ShortString;
   ValCol: COLORREF;
 begin
-  ValCol := MakeColorRef(102, 224, 255);
+  ValCol := MakeColorRef(76, 232, 156);
   if FSampleCount > 0 then
   begin
-    FormatFixed1(FSampleCache[FSampleCount - 1].AvgO2Pct, ' kPa', HeaderVal);
+    FormatFixed1(FSampleCache[FSampleCount - 1].AvgO2Pct, False, ' kPa', HeaderVal);
     if FSampleCache[FSampleCount - 1].AvgO2Pct < 16.0 then
       ValCol := MakeColorRef(255, 92, 92)
     else if FSampleCache[FSampleCount - 1].AvgO2Pct < O2_WARN_KPA then
@@ -782,45 +847,42 @@ begin
   else
     HeaderVal := '-- kPa';
 
-  DrawPanelFrame(ADC, APanelRect, 'ECLSS O2 PARTIAL (kPa)', HeaderVal, ValCol, PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Oxygen', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
-  if (PlotW < 16) or (PlotH < 12) then
+  if (PlotW < 16) or (PlotH < 10) then
     Exit;
 
   InvRange := 1.0 / (O2_SCALE_MAX_KPA - O2_SCALE_MIN_KPA);
 
-  // Fixed physiological Y-axis range (10..25 kPa)
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top - 2, '25', FFontAxis, MakeColorRef(132, 160, 188));
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Top + (PlotH shr 1) - 5, '18', FFontAxis, MakeColorRef(112, 140, 168));
-  DrawTextRight(ADC, PlotRect.Left - 4, PlotRect.Bottom - 9, '10', FFontAxis, MakeColorRef(112, 140, 168));
-
-  // Minimum nominal O2 partial pressure threshold (19.0 kPa)
-  WarnY := PlotRect.Bottom - Round(Clamp01((O2_WARN_KPA - O2_SCALE_MIN_KPA) * InvRange) * PlotH);
-  DrawHorizontalRule(ADC, PlotRect.Left + 1, PlotRect.Right - 1, WarnY, FPenThresholdWarn);
-
-  if FSampleCount <= 0 then
-    Exit;
-
-  XStepDiv := Max(1, FSampleCount - 1);
-  for I := 0 to FSampleCount - 1 do
+  if FSampleCount > 0 then
   begin
-    if FSampleCount = 1 then
-      FPointsA[I].X := PlotRect.Right
-    else
-      FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
+    XStepDiv := Max(1, FSampleCount - 1);
+    for I := 0 to FSampleCount - 1 do
+    begin
+      if FSampleCount = 1 then
+        FPointsA[I].X := PlotRect.Right - 4
+      else
+        FPointsA[I].X := PlotRect.Left + ((PlotW * I) div XStepDiv);
 
-    NormY := Clamp01((FSampleCache[I].AvgO2Pct - O2_SCALE_MIN_KPA) * InvRange);
-    FPointsA[I].Y := PlotRect.Bottom - Round(NormY * PlotH);
+      NormY := Clamp01((FSampleCache[I].AvgO2Pct - O2_SCALE_MIN_KPA) * InvRange);
+      FPointsA[I].Y := PlotRect.Bottom - Round(NormY * (PlotH - 3)) - 1;
+    end;
+
+    FillAreaUnderStrip(ADC, FPointsA, FSampleCount, PlotRect.Bottom, FBrushAreaO2);
   end;
 
-  StrokePointStrip(ADC, FPointsA, FSampleCount, FPenOxygen);
+  DrawPlotGrid(ADC, PlotRect);
 
-  FormatClockHHMM(FSampleCache[0].SimElapsedSec, TStart);
-  FormatClockHHMM(FSampleCache[FSampleCount - 1].SimElapsedSec, TEnd);
-  DrawTextRaw(ADC, PlotRect.Left, PlotRect.Bottom + 2, TStart, FFontAxis, MakeColorRef(118, 146, 174));
-  DrawTextRight(ADC, PlotRect.Right, PlotRect.Bottom + 2, TEnd, FFontAxis, MakeColorRef(148, 180, 212));
+  WarnY := PlotRect.Bottom - Round(Clamp01((O2_WARN_KPA - O2_SCALE_MIN_KPA) * InvRange) * (PlotH - 3)) - 1;
+  DrawHorizontalRule(ADC, PlotRect.Left + 1, PlotRect.Right - 1, WarnY, FPenThresholdWarn);
+
+  if FSampleCount > 0 then
+  begin
+    StrokePointStrip(ADC, FPointsA, FSampleCount, FPenOxygen);
+    DrawEndDot(ADC, FPointsA[FSampleCount - 1].X, FPointsA[FSampleCount - 1].Y, FBrushDotO2);
+  end;
 end;
 
 procedure TTelemetryChartRenderer.RebuildCache(
@@ -846,32 +908,32 @@ begin
     tcmPower:
       begin
         R1 := MakeRect(PAD_OUTER, PAD_OUTER, FWidth - PAD_OUTER, FHeight - PAD_OUTER);
-        RenderPowerPanel(DC, R1);
+        RenderPowerPanel(DC, R1, True);
       end;
 
     tcmThermal:
       begin
         R1 := MakeRect(PAD_OUTER, PAD_OUTER, FWidth - PAD_OUTER, FHeight - PAD_OUTER);
-        RenderThermalPanel(DC, R1);
+        RenderThermalPanel(DC, R1, True);
       end;
 
     tcmOxygen:
       begin
         R1 := MakeRect(PAD_OUTER, PAD_OUTER, FWidth - PAD_OUTER, FHeight - PAD_OUTER);
-        RenderOxygenPanel(DC, R1);
+        RenderOxygenPanel(DC, R1, True);
       end;
   else
-    // tcmCombined: 3 stacked telemetry charts sharing a synchronized time axis
+    // tcmCombined: 3 stacked telemetry charts; bottom chart carries shared time axis
     AvailH := FHeight - (PAD_OUTER * 2) - (PANEL_GAP * 2);
-    PanelH := Max(48, AvailH div 3);
+    PanelH := Max(42, (AvailH - 10) div 3);
 
     R1 := MakeRect(PAD_OUTER, PAD_OUTER, FWidth - PAD_OUTER, PAD_OUTER + PanelH);
     R2 := MakeRect(PAD_OUTER, R1.Bottom + PANEL_GAP, FWidth - PAD_OUTER, R1.Bottom + PANEL_GAP + PanelH);
     R3 := MakeRect(PAD_OUTER, R2.Bottom + PANEL_GAP, FWidth - PAD_OUTER, FHeight - PAD_OUTER);
 
-    RenderPowerPanel(DC, R1);
-    RenderThermalPanel(DC, R2);
-    RenderOxygenPanel(DC, R3);
+    RenderPowerPanel(DC, R1, False);
+    RenderThermalPanel(DC, R2, False);
+    RenderOxygenPanel(DC, R3, True);
   end;
 
   FLastTelemetryVersion := ASnap.TelemetryVersion;
@@ -925,7 +987,6 @@ begin
   if not HitTestSample(AHoverX, Sample) then
     Exit;
 
-  // Vertical inspection crosshair across cached plot area
   OldPen := SelectObject(ADC, FPenCrosshair);
   Windows.MoveToEx(ADC, AHoverX, FLastPlotTop, nil);
   Windows.LineTo(ADC, AHoverX, FLastPlotBottom);
@@ -935,39 +996,39 @@ begin
   case AMode of
     tcmPower:
       begin
-        FormatFixed1(Sample.PowerGenKw, 'kW', S1);
-        FormatFixed1(Sample.PowerLoadKw, 'kW', S2);
-        Line1 := 'T ' + TimeStr + '  G:' + S1;
+        FormatFixed1(Sample.PowerGenKw, False, 'kW', S1);
+        FormatFixed1(Sample.PowerLoadKw, False, 'kW', S2);
+        Line1 := 'TIME ' + TimeStr + '  G:' + S1;
         Line2 := 'LOAD: ' + S2;
       end;
     tcmThermal:
       begin
-        FormatFixed1(Sample.MaxTempC, 'C', S1);
-        Line1 := 'T ' + TimeStr;
-        Line2 := 'PEAK: ' + S1;
+        FormatFixed1(Sample.MaxTempC, False, 'C', S1);
+        Line1 := 'TIME ' + TimeStr;
+        Line2 := 'MAX TEMP: ' + S1;
       end;
     tcmOxygen:
       begin
-        FormatFixed1(Sample.AvgO2Pct, 'kPa', S1);
-        Line1 := 'T ' + TimeStr;
-        Line2 := 'O2: ' + S1;
+        FormatFixed1(Sample.AvgO2Pct, False, 'kPa', S1);
+        Line1 := 'TIME ' + TimeStr;
+        Line2 := 'OXYGEN: ' + S1;
       end;
   else
-    FormatFixed1(Sample.PowerGenKw, '', S1);
-    FormatFixed1(Sample.MaxTempC, 'C', S2);
-    Line1 := TimeStr + '  P:' + S1 + 'kW';
-    FormatFixed1(Sample.AvgO2Pct, 'kPa', S1);
+    FormatFixed1(Sample.PowerGenKw - Sample.PowerLoadKw, True, 'kW', S1);
+    FormatFixed1(Sample.MaxTempC, False, 'C', S2);
+    Line1 := TimeStr + '  NET:' + S1;
+    FormatFixed1(Sample.AvgO2Pct, False, 'kPa', S1);
     Line2 := 'T:' + S2 + '  O2:' + S1;
   end;
 
-  TipW := 136;
+  TipW := 148;
   TipH := 32;
   TipX := AHoverX + 10;
   if (TipX + TipW) > (FWidth - 6) then
     TipX := AHoverX - TipW - 10;
   if TipX < 6 then
     TipX := 6;
-  TipY := 24;
+  TipY := 22;
 
   TipRect := MakeRect(TipX, TipY, TipX + TipW, TipY + TipH);
   Windows.FillRect(ADC, TipRect, FBrushTooltipBg);
@@ -996,14 +1057,12 @@ begin
   if (ATargetDC = 0) or (not EnsureSize(AWidth, AHeight)) then
     Exit;
 
-  // Rebuild cached plot ONLY when telemetry data, chart mode, or viewport changes
   if FDirty or
      (ASnap.TelemetryVersion <> FLastTelemetryVersion) or
      (ASnap.TelemetryCount <> FLastTelemetryCount) or
      (AMode <> FLastMode) then
     RebuildCache(ASnap, AMode);
 
-  // Fast path: zero extra copy when no hover crosshair is active
   if (AHoverX < FLastPlotLeft) or (AHoverX > FLastPlotRight) or (FSampleCount <= 0) then
   begin
     Windows.BitBlt(
@@ -1016,7 +1075,6 @@ begin
     Exit;
   end;
 
-  // Composite crosshair onto FHoverBuffer for flicker-free presentation
   HoverDC := FHoverBuffer.Canvas.Handle;
   Windows.BitBlt(
     HoverDC,

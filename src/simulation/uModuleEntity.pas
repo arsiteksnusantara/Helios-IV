@@ -15,7 +15,7 @@ type
   { TModuleEntity
     Represents a single modular node of HELIOS-IV.
     Embeds TModuleStateRec directly for O(1) zero-allocation snapshot export
-    and fast Win32 cache locality across physics subsystem passes. }
+    and fast cache locality across physics subsystem passes. }
   TModuleEntity = class
   private
     FSpec: TModuleCatalogEntry;
@@ -32,12 +32,15 @@ type
     function GetModuleType: TModuleType; inline;
     function GetPressurized: Boolean; inline;
     function GetEVARepairOnly: Boolean; inline;
+    function GetExternalRadiatorEVAOnly: Boolean; inline;
     function GetHasRadiationShelter: Boolean; inline;
+    function GetEmergencyShelterSlots: Integer; inline;
     function GetHasMainThrusters: Boolean; inline;
     function GetHasEVAAirlock: Boolean; inline;
     function GetCanFold: Boolean; inline;
     function GetAdjustablePump: Boolean; inline;
     function GetEffectivePowerOnline: Boolean; inline;
+    function GetBatteryMaxKwh: Double; inline;
   public
     constructor Create(
       AUID: Integer;
@@ -98,7 +101,7 @@ type
     function AddSpareParts(AAmountKg: Double): Double;
     function ConsumeSpareParts(AAmountKg: Double): Double;
 
-    // Clamps physical bounds and updates HasWarning / HasCritical flags.
+    // Clamps physical bounds (NaN-safe) and updates HasWarning / HasCritical flags.
     procedure ClampPhysicalState;
     procedure EvaluateAlertStatus(const ABalancing: TBalancingConfig);
 
@@ -109,7 +112,9 @@ type
     property ModuleType: TModuleType read GetModuleType;
     property IsPressurized: Boolean read GetPressurized;
     property EVARepairOnly: Boolean read GetEVARepairOnly;
+    property ExternalRadiatorEVAOnly: Boolean read GetExternalRadiatorEVAOnly;
     property HasRadiationShelter: Boolean read GetHasRadiationShelter;
+    property EmergencyShelterSlots: Integer read GetEmergencyShelterSlots;
     property HasMainThrusters: Boolean read GetHasMainThrusters;
     property HasEVAAirlock: Boolean read GetHasEVAAirlock;
     property CanFold: Boolean read GetCanFold;
@@ -117,6 +122,7 @@ type
     property IsPowerShed: Boolean read FIsPowerShed write FIsPowerShed;
     property IsResearchRunning: Boolean read FIsResearchRunning write FIsResearchRunning;
     property EffectivePowerOnline: Boolean read GetEffectivePowerOnline;
+    property BatteryMaxKwh: Double read GetBatteryMaxKwh;
     property UnpoweredSec: Double read FUnpoweredSec write FUnpoweredSec;
   end;
 
@@ -126,7 +132,7 @@ const
   DEG_TO_RAD                = Pi / 180.0;
   KG_TO_TON                 = 0.001;
   MIN_SOLAR_ALIGN_FACTOR    = 0.15;
-  UNPRESSURIZED_HEAT_CAP    = 0.03;   // Structural thermal mass fallback (kWh/C)
+  UNPRESSURIZED_HEAT_CAP    = 0.05;   // Structural thermal mass fallback (kWh/C)
   LEAK_DETECT_DROP_KPA      = 1.5;    // Blueprint 9.2 detection delta
   MIN_BATTERY_CAPACITY_FRAC = 0.25;   // Battery never degrades below 25% nominal
   CRITICAL_TEMP_HIGH_C      = 38.0;
@@ -134,9 +140,11 @@ const
   CRITICAL_INTEGRITY_PCT    = 40.0;
   WARNING_INTEGRITY_PCT     = 80.0;
 
-function ClampD(AVal, AMin, AMax: Double): Double; inline;
+function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
 begin
-  if AVal < AMin then
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
     Result := AMin
   else if AVal > AMax then
     Result := AMax
@@ -144,14 +152,21 @@ begin
     Result := AVal;
 end;
 
-function ClampS(AVal, AMin, AMax: Single): Single; inline;
+function SafeClampS(AVal, AMin, AMax, ADefault: Single): Single; inline;
 begin
-  if AVal < AMin then
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
     Result := AMin
   else if AVal > AMax then
     Result := AMax
   else
     Result := AVal;
+end;
+
+function IsValidPositive(AVal: Double): Boolean; inline;
+begin
+  Result := (not IsNan(AVal)) and (not IsInfinite(AVal)) and (AVal > 0.0);
 end;
 
 { TModuleEntity }
@@ -167,10 +182,10 @@ begin
   FSpec := ACatalogEntry;
   FillChar(FState, SizeOf(FState), 0);
 
-  FState.UID               := AUID;
+  FState.UID               := Max(1, AUID);
   FState.ModuleType        := ACatalogEntry.ModuleType;
-  FState.GridX             := AGridX;
-  FState.GridY             := AGridY;
+  FState.GridX             := EnsureRange(AGridX, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
+  FState.GridY             := EnsureRange(AGridY, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
   FState.RotationDeg       := 0.0;
   FState.SolarAngleDeg     := 0.0;
   FState.SolarAutoTrack    := True;
@@ -213,15 +228,29 @@ procedure TModuleEntity.LoadFromState(
   const ASrc: TModuleStateRec;
   const ACatalogEntry: TModuleCatalogEntry
 );
+var
+  MinBattCap: Double;
 begin
   FSpec := ACatalogEntry;
   FState := ASrc;
+  FState.ModuleType := ACatalogEntry.ModuleType;
 
-  // Hydrate catalog-derived battery ceiling if not persisted separately
-  if FState.BatteryMaxKwh < ACatalogEntry.BatteryCapacityKwh then
-    FState.BatteryMaxKwh := ACatalogEntry.BatteryCapacityKwh;
-  if FState.BatteryChargeKwh > FState.BatteryMaxKwh then
-    FState.BatteryChargeKwh := FState.BatteryMaxKwh;
+  // Preserve persisted battery degradation; hydrate only if uninitialized (<= 0)
+  if ACatalogEntry.BatteryCapacityKwh > 0.0 then
+  begin
+    MinBattCap := ACatalogEntry.BatteryCapacityKwh * MIN_BATTERY_CAPACITY_FRAC;
+    if (FState.BatteryMaxKwh <= 0.0) or IsNan(FState.BatteryMaxKwh) then
+      FState.BatteryMaxKwh := ACatalogEntry.BatteryCapacityKwh
+    else
+      FState.BatteryMaxKwh := SafeClampD(
+        FState.BatteryMaxKwh,
+        MinBattCap,
+        ACatalogEntry.BatteryCapacityKwh,
+        ACatalogEntry.BatteryCapacityKwh
+      );
+  end
+  else
+    FState.BatteryMaxKwh := 0.0;
 
   FIsPowerShed := False;
   FIsResearchRunning := (FState.ModuleType in [mtSciLab, mtBioLab]) and FState.PowerEnabled;
@@ -260,9 +289,22 @@ begin
   Result := FSpec.EVARepairOnly;
 end;
 
+function TModuleEntity.GetExternalRadiatorEVAOnly: Boolean;
+begin
+  Result := FSpec.ExternalRadiatorEVAOnly;
+end;
+
 function TModuleEntity.GetHasRadiationShelter: Boolean;
 begin
   Result := FSpec.HasRadiationShelter;
+end;
+
+function TModuleEntity.GetEmergencyShelterSlots: Integer;
+begin
+  if FSpec.EmergencyShelterSlots > 0 then
+    Result := FSpec.EmergencyShelterSlots
+  else
+    Result := FSpec.MaxCrewSlots;
 end;
 
 function TModuleEntity.GetHasMainThrusters: Boolean;
@@ -288,6 +330,11 @@ end;
 function TModuleEntity.GetEffectivePowerOnline: Boolean;
 begin
   Result := FState.PowerEnabled and (not FIsPowerShed);
+end;
+
+function TModuleEntity.GetBatteryMaxKwh: Double;
+begin
+  Result := FState.BatteryMaxKwh;
 end;
 
 function TModuleEntity.GetWorldCenter: TVec2f;
@@ -316,7 +363,7 @@ begin
   // Water density ~1 kg/L; combine all consumables into metric tons
   StoredKg := FState.O2StoredKg + FState.WaterStoredL +
               FState.HydrazineStoredKg + FState.SparePartsStoredKg;
-  Result := FSpec.DryMassTon + (StoredKg * KG_TO_TON);
+  Result := Max(LIMIT_MIN_DRY_MASS_TON, FSpec.DryMassTon) + (Max(0.0, StoredKg) * KG_TO_TON);
 end;
 
 function TModuleEntity.GetCurrentDragAreaM2: Double;
@@ -347,8 +394,8 @@ begin
   else
     Result := UNPRESSURIZED_HEAT_CAP;
 
-  if Result < 0.01 then
-    Result := 0.01;
+  if Result < 0.02 then
+    Result := 0.02;
 end;
 
 function TModuleEntity.CalcRequestedPowerKw: Double;
@@ -403,7 +450,12 @@ begin
   end;
 
   if FState.IsFolded then
-    FoldFactor := ABalancing.SolarFoldedPowerMultiplier
+  begin
+    if FSpec.FoldedPowerMultiplier > 0.0 then
+      FoldFactor := FSpec.FoldedPowerMultiplier
+    else
+      FoldFactor := ABalancing.SolarFoldedPowerMultiplier;
+  end
   else
     FoldFactor := 1.0;
 
@@ -440,8 +492,14 @@ begin
   else
     PumpFactor := 1.0;
 
-  if FState.IsFolded and (FState.ModuleType in [mtATCS, mtCore]) then
-    FoldFactor := 0.35
+  // Folding ATCS radiator truss reduces heat rejection via catalog multiplier (closes drag exploit)
+  if FState.IsFolded and (FState.ModuleType = mtATCS) then
+  begin
+    if FSpec.FoldedRadiatorMultiplier > 0.0 then
+      FoldFactor := FSpec.FoldedRadiatorMultiplier
+    else
+      FoldFactor := DEF_RADIATOR_FOLDED_MULT;
+  end
   else
     FoldFactor := 1.0;
 
@@ -450,14 +508,20 @@ end;
 
 function TModuleEntity.GetBatteryThermalThrottleFactor(const ABalancing: TBalancingConfig): Double;
 var
-  ExcessTemp: Double;
+  ExcessTemp, FloorFactor: Double;
 begin
   // Blueprint section 3: above 45 C, battery output throttles down to prevent permanent damage
   if FState.TemperatureC <= ABalancing.BatteryOverheatThresholdC then
     Exit(1.0);
 
+  FloorFactor := SafeClampD(
+    ABalancing.BatteryOverheatDeratingMultiplier,
+    0.20,
+    0.95,
+    DEF_BATTERY_OVERHEAT_DERATE
+  );
   ExcessTemp := FState.TemperatureC - ABalancing.BatteryOverheatThresholdC;
-  Result := ClampD(1.0 - (ExcessTemp * 0.04), 0.20, 1.0);
+  Result := SafeClampD(1.0 - (ExcessTemp * 0.04), FloorFactor, 1.0, FloorFactor);
 end;
 
 procedure TModuleEntity.SetPowerEnabled(AEnabled: Boolean);
@@ -480,12 +544,17 @@ end;
 
 procedure TModuleEntity.SetPumpThrottle(AValue: Double; const ABalancing: TBalancingConfig);
 begin
-  FState.PumpThrottle := ClampD(AValue, ABalancing.PumpThrottleMin, ABalancing.PumpThrottleMax);
+  FState.PumpThrottle := SafeClampD(
+    AValue,
+    ABalancing.PumpThrottleMin,
+    ABalancing.PumpThrottleMax,
+    1.0
+  );
 end;
 
 procedure TModuleEntity.SetSolarAngle(AAngleDeg: Single);
 begin
-  FState.SolarAngleDeg := ClampS(AAngleDeg, -90.0, 90.0);
+  FState.SolarAngleDeg := SafeClampS(AAngleDeg, -90.0, 90.0, 0.0);
 end;
 
 procedure TModuleEntity.SetSolarAutoTrack(AAutoTrack: Boolean);
@@ -501,10 +570,10 @@ end;
 
 procedure TModuleEntity.ApplyDamage(AIntegrityLossPct, AEfficiencyLossPct: Double);
 begin
-  if AIntegrityLossPct > 0.0 then
-    FState.IntegrityPct := ClampD(FState.IntegrityPct - AIntegrityLossPct, 0.0, 100.0);
-  if AEfficiencyLossPct > 0.0 then
-    FState.EfficiencyPct := ClampD(FState.EfficiencyPct - AEfficiencyLossPct, 5.0, 100.0);
+  if IsValidPositive(AIntegrityLossPct) then
+    FState.IntegrityPct := SafeClampD(FState.IntegrityPct - AIntegrityLossPct, 0.0, 100.0, FState.IntegrityPct);
+  if IsValidPositive(AEfficiencyLossPct) then
+    FState.EfficiencyPct := SafeClampD(FState.EfficiencyPct - AEfficiencyLossPct, 5.0, 100.0, FState.EfficiencyPct);
 end;
 
 procedure TModuleEntity.TriggerLeak(ASeverity: TLeakSeverity; AImmediateDetect: Boolean);
@@ -536,7 +605,7 @@ var
   DeficitInteg, DeficitEff, Applied: Double;
 begin
   Result := 0.0;
-  if ADeltaPct <= 0.0 then
+  if not IsValidPositive(ADeltaPct) then
     Exit;
 
   DeficitInteg := 100.0 - FState.IntegrityPct;
@@ -546,12 +615,17 @@ begin
   if (DeficitInteg > 0.0) or (DeficitEff > 0.0) then
   begin
     Applied := Min(ADeltaPct, Max(DeficitInteg, DeficitEff));
-    FState.IntegrityPct  := ClampD(FState.IntegrityPct + ADeltaPct, 0.0, 100.0);
-    FState.EfficiencyPct := ClampD(FState.EfficiencyPct + ADeltaPct, 5.0, 100.0);
+    FState.IntegrityPct  := SafeClampD(FState.IntegrityPct + ADeltaPct, 0.0, 100.0, 100.0);
+    FState.EfficiencyPct := SafeClampD(FState.EfficiencyPct + ADeltaPct, 5.0, 100.0, 100.0);
     Result := Applied;
+  end
+  else if FState.HasLeak then
+  begin
+    // Charge spare parts / work progress even when patching a leak on a high-integrity hull
+    Result := ADeltaPct;
   end;
 
-  // Patching integrity above 90% seals minor/moderate hull leaks automatically
+  // Patching integrity above 90% seals hull leaks once repair work is applied
   if FState.HasLeak and (FState.IntegrityPct >= 90.0) then
     PatchLeak;
 end;
@@ -560,11 +634,16 @@ procedure TModuleEntity.DegradeBatteryMaxCapacity(ALossKwh: Double);
 var
   MinCap: Double;
 begin
-  if (ALossKwh <= 0.0) or (FSpec.BatteryCapacityKwh <= 0.0) then
+  if (not IsValidPositive(ALossKwh)) or (FSpec.BatteryCapacityKwh <= 0.0) then
     Exit;
 
   MinCap := FSpec.BatteryCapacityKwh * MIN_BATTERY_CAPACITY_FRAC;
-  FState.BatteryMaxKwh := ClampD(FState.BatteryMaxKwh - ALossKwh, MinCap, FSpec.BatteryCapacityKwh);
+  FState.BatteryMaxKwh := SafeClampD(
+    FState.BatteryMaxKwh - ALossKwh,
+    MinCap,
+    FSpec.BatteryCapacityKwh,
+    FSpec.BatteryCapacityKwh
+  );
   if FState.BatteryChargeKwh > FState.BatteryMaxKwh then
     FState.BatteryChargeKwh := FState.BatteryMaxKwh;
 end;
@@ -580,7 +659,7 @@ function TModuleEntity.AddO2(AAmountKg: Double): Double;
 var
   FreeCap: Double;
 begin
-  if (AAmountKg <= 0.0) or (FSpec.CapO2Kg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FSpec.CapO2Kg <= 0.0) then
     Exit(0.0);
   FreeCap := FSpec.CapO2Kg - FState.O2StoredKg;
   if FreeCap <= 0.0 then
@@ -591,7 +670,7 @@ end;
 
 function TModuleEntity.ConsumeO2(AAmountKg: Double): Double;
 begin
-  if (AAmountKg <= 0.0) or (FState.O2StoredKg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FState.O2StoredKg <= 0.0) then
     Exit(0.0);
   Result := Min(AAmountKg, FState.O2StoredKg);
   FState.O2StoredKg := FState.O2StoredKg - Result;
@@ -601,7 +680,7 @@ function TModuleEntity.AddWater(AAmountL: Double): Double;
 var
   FreeCap: Double;
 begin
-  if (AAmountL <= 0.0) or (FSpec.CapWaterL <= 0.0) then
+  if (not IsValidPositive(AAmountL)) or (FSpec.CapWaterL <= 0.0) then
     Exit(0.0);
   FreeCap := FSpec.CapWaterL - FState.WaterStoredL;
   if FreeCap <= 0.0 then
@@ -612,7 +691,7 @@ end;
 
 function TModuleEntity.ConsumeWater(AAmountL: Double): Double;
 begin
-  if (AAmountL <= 0.0) or (FState.WaterStoredL <= 0.0) then
+  if (not IsValidPositive(AAmountL)) or (FState.WaterStoredL <= 0.0) then
     Exit(0.0);
   Result := Min(AAmountL, FState.WaterStoredL);
   FState.WaterStoredL := FState.WaterStoredL - Result;
@@ -622,7 +701,7 @@ function TModuleEntity.AddHydrazine(AAmountKg: Double): Double;
 var
   FreeCap: Double;
 begin
-  if (AAmountKg <= 0.0) or (FSpec.CapHydrazineKg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FSpec.CapHydrazineKg <= 0.0) then
     Exit(0.0);
   FreeCap := FSpec.CapHydrazineKg - FState.HydrazineStoredKg;
   if FreeCap <= 0.0 then
@@ -633,7 +712,7 @@ end;
 
 function TModuleEntity.ConsumeHydrazine(AAmountKg: Double): Double;
 begin
-  if (AAmountKg <= 0.0) or (FState.HydrazineStoredKg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FState.HydrazineStoredKg <= 0.0) then
     Exit(0.0);
   Result := Min(AAmountKg, FState.HydrazineStoredKg);
   FState.HydrazineStoredKg := FState.HydrazineStoredKg - Result;
@@ -643,7 +722,7 @@ function TModuleEntity.AddSpareParts(AAmountKg: Double): Double;
 var
   FreeCap: Double;
 begin
-  if (AAmountKg <= 0.0) or (FSpec.CapSparePartsKg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FSpec.CapSparePartsKg <= 0.0) then
     Exit(0.0);
   FreeCap := FSpec.CapSparePartsKg - FState.SparePartsStoredKg;
   if FreeCap <= 0.0 then
@@ -654,7 +733,7 @@ end;
 
 function TModuleEntity.ConsumeSpareParts(AAmountKg: Double): Double;
 begin
-  if (AAmountKg <= 0.0) or (FState.SparePartsStoredKg <= 0.0) then
+  if (not IsValidPositive(AAmountKg)) or (FState.SparePartsStoredKg <= 0.0) then
     Exit(0.0);
   Result := Min(AAmountKg, FState.SparePartsStoredKg);
   FState.SparePartsStoredKg := FState.SparePartsStoredKg - Result;
@@ -662,23 +741,26 @@ end;
 
 procedure TModuleEntity.ClampPhysicalState;
 begin
-  FState.IntegrityPct      := ClampD(FState.IntegrityPct, 0.0, 100.0);
-  FState.EfficiencyPct     := ClampD(FState.EfficiencyPct, 5.0, 100.0);
-  FState.TemperatureC      := ClampD(FState.TemperatureC, -80.0, 140.0);
-  FState.CoolantTempC      := ClampD(FState.CoolantTempC, -40.0, 120.0);
-  FState.BatteryMaxKwh     := ClampD(FState.BatteryMaxKwh, 0.0, FSpec.BatteryCapacityKwh);
-  FState.BatteryChargeKwh  := ClampD(FState.BatteryChargeKwh, 0.0, FState.BatteryMaxKwh);
-  FState.PumpThrottle      := ClampD(FState.PumpThrottle, 0.0, 1.0);
-  FState.O2StoredKg        := ClampD(FState.O2StoredKg, 0.0, FSpec.CapO2Kg);
-  FState.WaterStoredL      := ClampD(FState.WaterStoredL, 0.0, FSpec.CapWaterL);
-  FState.HydrazineStoredKg := ClampD(FState.HydrazineStoredKg, 0.0, FSpec.CapHydrazineKg);
-  FState.SparePartsStoredKg := ClampD(FState.SparePartsStoredKg, 0.0, FSpec.CapSparePartsKg);
+  FState.GridX              := EnsureRange(FState.GridX, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
+  FState.GridY              := EnsureRange(FState.GridY, -LIMIT_GRID_COORD_ABS, LIMIT_GRID_COORD_ABS);
+  FState.SolarAngleDeg      := SafeClampS(FState.SolarAngleDeg, -90.0, 90.0, 0.0);
+  FState.IntegrityPct       := SafeClampD(FState.IntegrityPct, 0.0, 100.0, 100.0);
+  FState.EfficiencyPct      := SafeClampD(FState.EfficiencyPct, 5.0, 100.0, 100.0);
+  FState.TemperatureC       := SafeClampD(FState.TemperatureC, -80.0, 140.0, DEF_CABIN_TEMP_INIT_C);
+  FState.CoolantTempC       := SafeClampD(FState.CoolantTempC, -40.0, 120.0, DEF_CABIN_TEMP_INIT_C);
+  FState.BatteryMaxKwh      := SafeClampD(FState.BatteryMaxKwh, 0.0, FSpec.BatteryCapacityKwh, FSpec.BatteryCapacityKwh);
+  FState.BatteryChargeKwh   := SafeClampD(FState.BatteryChargeKwh, 0.0, FState.BatteryMaxKwh, FState.BatteryMaxKwh);
+  FState.PumpThrottle       := SafeClampD(FState.PumpThrottle, DEF_PUMP_THROTTLE_MIN, DEF_PUMP_THROTTLE_MAX, 1.0);
+  FState.O2StoredKg         := SafeClampD(FState.O2StoredKg, 0.0, FSpec.CapO2Kg, 0.0);
+  FState.WaterStoredL       := SafeClampD(FState.WaterStoredL, 0.0, FSpec.CapWaterL, 0.0);
+  FState.HydrazineStoredKg  := SafeClampD(FState.HydrazineStoredKg, 0.0, FSpec.CapHydrazineKg, 0.0);
+  FState.SparePartsStoredKg := SafeClampD(FState.SparePartsStoredKg, 0.0, FSpec.CapSparePartsKg, 0.0);
 
   if FSpec.Pressurized then
   begin
-    FState.PressureKpa  := ClampD(FState.PressureKpa, 0.0, 120.0);
-    FState.O2PartialKpa := ClampD(FState.O2PartialKpa, 0.0, FState.PressureKpa);
-    FState.CO2Ppm       := ClampD(FState.CO2Ppm, 0.0, 20000.0);
+    FState.PressureKpa  := SafeClampD(FState.PressureKpa, 0.0, 120.0, DEF_PRESSURE_INIT_KPA);
+    FState.O2PartialKpa := SafeClampD(FState.O2PartialKpa, 0.0, FState.PressureKpa, DEF_O2_PARTIAL_INIT_KPA);
+    FState.CO2Ppm       := SafeClampD(FState.CO2Ppm, 0.0, 20000.0, DEF_CO2_INIT_PPM);
   end
   else
   begin
@@ -739,4 +821,3 @@ begin
 end;
 
 end.
-

@@ -111,8 +111,8 @@ type
   { TLogConsoleController
     Bottom-docked mission event console controller for HELIOS-IV.
     Polls TSimulationThread with O(1) version dirty checks, maintains a flat
-    fixed-capacity ring buffer, applies instant severity filtering (Semua,
-    Peringatan, Kritis), and routes clickable alerts to the viewport/inspector. }
+    fixed-capacity ring buffer, applies instant severity filtering (All,
+    Warning, Critical), and routes clickable alerts to the viewport/inspector. }
   TLogConsoleController = class
   private
     FHostPanel: TDarkPanel;
@@ -193,12 +193,12 @@ const
   SCROLLBAR_BASE_W   = 11;
   MIN_THUMB_H_PX     = 18;
 
-  TAG_CRIT: ShortString = 'KRITIS';
-  TAG_WARN: ShortString = 'PERING';
+  TAG_CRIT: ShortString = 'CRIT  ';
+  TAG_WARN: ShortString = 'WARN  ';
   TAG_INFO: ShortString = 'INFO  ';
-  TAG_SYS:  ShortString = 'SISTEM';
-  TAG_JUMP: ShortString = '[LOKASI]';
-  EMPTY_MSG: ShortString = 'TIDAK ADA KEJADIAN TELEMETRI YANG SESUAI FILTER';
+  TAG_SYS:  ShortString = 'SYSTEM';
+  TAG_JUMP: ShortString = '[LOCATE]';
+  EMPTY_MSG: ShortString = 'NO TELEMETRY EVENTS MATCH CURRENT FILTER';
 
 function MakeRect(AL, AT, AR, AB: Integer): TRect; inline;
 begin
@@ -817,7 +817,7 @@ begin
     FHostPanel.ShowHeader      := True;
     FHostPanel.ShowAccentStrip := True;
     FHostPanel.AccentColor     := DARK_COL_ACCENT_BLUE;
-    FHostPanel.HeaderText      := 'LOG KEJADIAN & KONSOL SISTEM';
+    FHostPanel.HeaderText      := 'EVENT LOG & SYSTEM CONSOLE';
     FHostPanel.OnResize        := @HandleHostResize;
     BuildControls;
     RelayoutIfNeeded;
@@ -853,10 +853,10 @@ end;
 
 procedure TLogConsoleController.BuildControls;
 begin
-  // 3 Blueprint Filter Tabs: Semua | Peringatan | Kritis
-  FBtnAll  := CreateToolButton('Semua',      dbsPrimary, Ord(lfmAll),      @HandleFilterClick);
-  FBtnWarn := CreateToolButton('Peringatan', dbsWarning, Ord(lfmWarning),  @HandleFilterClick);
-  FBtnCrit := CreateToolButton('Kritis',     dbsDanger,  Ord(lfmCritical), @HandleFilterClick);
+  // 3 Blueprint Filter Tabs: All | Warning | Critical
+  FBtnAll  := CreateToolButton('All',      dbsPrimary, Ord(lfmAll),      @HandleFilterClick);
+  FBtnWarn := CreateToolButton('Warning',  dbsWarning, Ord(lfmWarning),  @HandleFilterClick);
+  FBtnCrit := CreateToolButton('Critical', dbsDanger,  Ord(lfmCritical), @HandleFilterClick);
 
   FBtnAutoScroll := CreateToolButton('TAIL', dbsPrimary, 0, @HandleAutoScrollClick);
   FBtnAutoScroll.MonoFont := True;
@@ -904,13 +904,13 @@ begin
 
   // Left-aligned 3 blueprint filter tabs directly beneath panel header
   X := Pad;
-  FBtnAll.SetBounds(X, TabY, DPI.Px(64), TabH);
-  Inc(X, DPI.Px(64) + Gap);
+  FBtnAll.SetBounds(X, TabY, DPI.Px(58), TabH);
+  Inc(X, DPI.Px(58) + Gap);
 
-  FBtnWarn.SetBounds(X, TabY, DPI.Px(82), TabH);
-  Inc(X, DPI.Px(82) + Gap);
+  FBtnWarn.SetBounds(X, TabY, DPI.Px(74), TabH);
+  Inc(X, DPI.Px(74) + Gap);
 
-  FBtnCrit.SetBounds(X, TabY, DPI.Px(58), TabH);
+  FBtnCrit.SetBounds(X, TabY, DPI.Px(72), TabH);
 
   // Right-aligned utility buttons on the same filter strip
   RightX := W - Pad;

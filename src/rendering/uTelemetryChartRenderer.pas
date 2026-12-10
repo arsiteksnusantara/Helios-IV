@@ -710,7 +710,7 @@ begin
   else
     HeaderVal := '-- kW';
 
-  DrawPanelFrame(ADC, APanelRect, 'Daya Surya vs Beban', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Solar Gen vs Load', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
@@ -782,7 +782,7 @@ begin
   else
     HeaderVal := '-- C';
 
-  DrawPanelFrame(ADC, APanelRect, 'Suhu Maks', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Max Temp', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
@@ -847,7 +847,7 @@ begin
   else
     HeaderVal := '-- kPa';
 
-  DrawPanelFrame(ADC, APanelRect, 'Oksigen', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
+  DrawPanelFrame(ADC, APanelRect, 'Oxygen', HeaderVal, ValCol, AShowTimeAxis, PlotRect);
 
   PlotW := PlotRect.Right - PlotRect.Left;
   PlotH := PlotRect.Bottom - PlotRect.Top;
@@ -998,20 +998,20 @@ begin
       begin
         FormatFixed1(Sample.PowerGenKw, False, 'kW', S1);
         FormatFixed1(Sample.PowerLoadKw, False, 'kW', S2);
-        Line1 := 'WAKTU ' + TimeStr + '  G:' + S1;
-        Line2 := 'BEBAN: ' + S2;
+        Line1 := 'TIME ' + TimeStr + '  G:' + S1;
+        Line2 := 'LOAD: ' + S2;
       end;
     tcmThermal:
       begin
         FormatFixed1(Sample.MaxTempC, False, 'C', S1);
-        Line1 := 'WAKTU ' + TimeStr;
-        Line2 := 'SUHU MAKS: ' + S1;
+        Line1 := 'TIME ' + TimeStr;
+        Line2 := 'MAX TEMP: ' + S1;
       end;
     tcmOxygen:
       begin
         FormatFixed1(Sample.AvgO2Pct, False, 'kPa', S1);
-        Line1 := 'WAKTU ' + TimeStr;
-        Line2 := 'OKSIGEN: ' + S1;
+        Line1 := 'TIME ' + TimeStr;
+        Line2 := 'OXYGEN: ' + S1;
       end;
   else
     FormatFixed1(Sample.PowerGenKw - Sample.PowerLoadKw, True, 'kW', S1);

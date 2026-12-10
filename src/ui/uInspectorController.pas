@@ -32,9 +32,9 @@ type
 
   { TInspectorController
     Zero-allocation 3-card right-dock controller for HELIOS-IV:
-      Card 1: INSPEKTOR (Contextual Module / Bulkhead / Station telemetry & actions)
-      Card 2: KONTROL OPERASI && MANUVER (Auto-shed, Target Orbit, Reboost, Cargo)
-      Card 3: PENGATURAN SIMULASI (Grid Latar, Label Modul, Jeda Otomatis)
+      Card 1: INSPECTOR (Contextual Module / Bulkhead / Station telemetry & actions)
+      Card 2: OPERATIONS && MANEUVER CONTROL (Auto-shed, Target Orbit, Reboost, Cargo)
+      Card 3: SIMULATION SETTINGS (Background Grid, Module Labels, Auto-Pause)
     Pre-allocates all dark HUD widgets once and relayouts only on target/DPI/size change. }
   TInspectorController = class
   private
@@ -91,14 +91,14 @@ type
     FBtnShelterAll: TDarkButton;
     FBtnDebrisAvoid: TDarkButton;
 
-    // --- Card 2: Kontrol Operasi & Manuver ---
+    // --- Card 2: Operations & Maneuver Control ---
     FLblShedTitle: TLabel;
     FBtnShedPriority: TDarkButton;
     FSldTargetOrbit: TDarkSlider;
     FBtnReboost: TDarkButton;
     FBtnConfirmCargo: TDarkButton;
 
-    // --- Card 3: Pengaturan Simulasi ---
+    // --- Card 3: Simulation Settings ---
     FTogGrid: TDarkToggleSwitch;
     FTogLabels: TDarkToggleSwitch;
     FLblAutoPauseTitle: TLabel;
@@ -270,14 +270,14 @@ end;
 procedure TInspectorController.BuildControls;
 begin
   // =========================================================================
-  // Card 1: INSPEKTOR
+  // Card 1: INSPECTOR
   // =========================================================================
   FCardInspector := TDarkPanel.Create(FHostPanel);
   FCardInspector.Parent          := FHostPanel;
   FCardInspector.ShowHeader      := True;
   FCardInspector.ShowAccentStrip := True;
   FCardInspector.AccentColor     := DARK_COL_ACCENT_CYAN;
-  FCardInspector.HeaderText      := 'INSPEKTOR: STASIUN';
+  FCardInspector.HeaderText      := 'INSPECTOR: STATION';
 
   FLblKey1 := CreateCardLabel(FCardInspector, 8, False, False, DARK_COL_TEXT_SECONDARY, taLeftJustify);
   FLblVal1 := CreateCardLabel(FCardInspector, 9, True,  True,  DARK_COL_ACCENT_GREEN,   taRightJustify);
@@ -292,36 +292,37 @@ begin
 
   FTogPower := TDarkToggleSwitch.Create(FCardInspector);
   FTogPower.Parent   := FCardInspector;
-  FTogPower.Caption  := 'Daya Utama:';
-  FTogPower.OnText   := 'AKTIF';
-  FTogPower.OffText  := 'MATI';
+  FTogPower.Caption  := 'Main Power:';
+  FTogPower.OnText   := 'ON';
+  FTogPower.OffText  := 'OFF';
   FTogPower.OnColor  := DARK_COL_ACCENT_CYAN;
   FTogPower.OffColor := DARK_COL_ACCENT_RED;
   FTogPower.OnChange := @HandlePowerToggle;
 
   FLblBulkheadRow := CreateCardLabel(FCardInspector, 8, False, False, DARK_COL_TEXT_SECONDARY, taLeftJustify);
-  FLblBulkheadRow.Caption := 'Sekat Kedap:';
+  FLblBulkheadRow.Caption := 'Bulkheads:';
 
   FBtnHatchOpen := TDarkButton.Create(FCardInspector);
   FBtnHatchOpen.Parent      := FCardInspector;
-  FBtnHatchOpen.Caption     := 'BUKA';
+  FBtnHatchOpen.Caption     := 'OPEN';
   FBtnHatchOpen.ButtonStyle := dbsPrimary;
   FBtnHatchOpen.FontSizePt  := 8;
   FBtnHatchOpen.OnClick     := @HandleHatchOpenClick;
 
   FBtnHatchClose := TDarkButton.Create(FCardInspector);
   FBtnHatchClose.Parent      := FCardInspector;
-  FBtnHatchClose.Caption     := 'TUTUP';
+  FBtnHatchClose.Caption     := 'SEAL';
   FBtnHatchClose.ButtonStyle := dbsDefault;
   FBtnHatchClose.FontSizePt  := 8;
   FBtnHatchClose.OnClick     := @HandleHatchCloseClick;
 
   FSldPumpThrottle := TDarkSlider.Create(FCardInspector);
   FSldPumpThrottle.Parent      := FCardInspector;
-  FSldPumpThrottle.LabelText   := 'Pendingin Lokal:';
+  FSldPumpThrottle.LabelText   := 'Local Cooling:';
   FSldPumpThrottle.UnitSuffix  := '%';
-  FSldPumpThrottle.MinValue    := 15.0;
-  FSldPumpThrottle.MaxValue    := 100.0;
+  // Synchronized with balancing_constants.json & uConstants (25%..100%)
+  FSldPumpThrottle.MinValue    := DEF_PUMP_THROTTLE_MIN * 100.0;
+  FSldPumpThrottle.MaxValue    := DEF_PUMP_THROTTLE_MAX * 100.0;
   FSldPumpThrottle.StepSize    := 5.0;
   FSldPumpThrottle.Decimals    := 0;
   FSldPumpThrottle.AccentColor := DARK_COL_ACCENT_CYAN;
@@ -329,16 +330,16 @@ begin
 
   FTogFold := TDarkToggleSwitch.Create(FCardInspector);
   FTogFold.Parent   := FCardInspector;
-  FTogFold.Caption  := 'Lipat Panel/Radiator:';
-  FTogFold.OnText   := 'LIPAT';
-  FTogFold.OffText  := 'BUKA';
+  FTogFold.Caption  := 'Fold Array/Radiator:';
+  FTogFold.OnText   := 'FOLD';
+  FTogFold.OffText  := 'OPEN';
   FTogFold.OnColor  := DARK_COL_ACCENT_AMBER;
   FTogFold.OffColor := DARK_COL_ACCENT_CYAN;
   FTogFold.OnChange := @HandleFoldToggle;
 
   FBtnRepair := TDarkButton.Create(FCardInspector);
   FBtnRepair.Parent        := FCardInspector;
-  FBtnRepair.Caption       := 'TUGASKAN PERBAIKAN';
+  FBtnRepair.Caption       := 'ASSIGN REPAIR';
   FBtnRepair.ButtonStyle   := dbsDefault;
   FBtnRepair.ShowAccentBar := True;
   FBtnRepair.FontSizePt    := 8;
@@ -346,7 +347,7 @@ begin
 
   FBtnShelterAll := TDarkButton.Create(FCardInspector);
   FBtnShelterAll.Parent        := FCardInspector;
-  FBtnShelterAll.Caption       := 'LINDUNGI SEMUA KRU (CORE)';
+  FBtnShelterAll.Caption       := 'SHELTER ALL CREW (CORE)';
   FBtnShelterAll.ButtonStyle   := dbsWarning;
   FBtnShelterAll.ShowAccentBar := True;
   FBtnShelterAll.FontSizePt    := 8;
@@ -354,24 +355,24 @@ begin
 
   FBtnDebrisAvoid := TDarkButton.Create(FCardInspector);
   FBtnDebrisAvoid.Parent        := FCardInspector;
-  FBtnDebrisAvoid.Caption       := 'MANUVER HINDARI SERPIHAN';
+  FBtnDebrisAvoid.Caption       := 'DEBRIS AVOIDANCE MANEUVER';
   FBtnDebrisAvoid.ButtonStyle   := dbsDanger;
   FBtnDebrisAvoid.ShowAccentBar := True;
   FBtnDebrisAvoid.FontSizePt    := 8;
   FBtnDebrisAvoid.OnClick       := @HandleDebrisAvoidClick;
 
   // =========================================================================
-  // Card 2: KONTROL OPERASI && MANUVER (double ampersand avoids LCL mnemonic _)
+  // Card 2: OPERATIONS && MANEUVER CONTROL (double ampersand avoids LCL mnemonic _)
   // =========================================================================
   FCardOps := TDarkPanel.Create(FHostPanel);
   FCardOps.Parent          := FHostPanel;
   FCardOps.ShowHeader      := True;
   FCardOps.ShowAccentStrip := True;
   FCardOps.AccentColor     := DARK_COL_ACCENT_BLUE;
-  FCardOps.HeaderText      := 'KONTROL OPERASI && MANUVER';
+  FCardOps.HeaderText      := 'OPERATIONS && MANEUVER CONTROL';
 
   FLblShedTitle := CreateCardLabel(FCardOps, 8, False, False, DARK_COL_TEXT_SECONDARY, taLeftJustify);
-  FLblShedTitle.Caption := 'Prioritas Pemadaman:';
+  FLblShedTitle.Caption := 'Load-Shed Priority:';
 
   FBtnShedPriority := TDarkButton.Create(FCardOps);
   FBtnShedPriority.Parent      := FCardOps;
@@ -394,7 +395,7 @@ begin
 
   FBtnReboost := TDarkButton.Create(FCardOps);
   FBtnReboost.Parent        := FCardOps;
-  FBtnReboost.Caption       := 'EKSEKUSI REBOOST';
+  FBtnReboost.Caption       := 'EXECUTE REBOOST';
   FBtnReboost.ButtonStyle   := dbsPrimary;
   FBtnReboost.ShowAccentBar := True;
   FBtnReboost.FontSizePt    := 8;
@@ -402,25 +403,25 @@ begin
 
   FBtnConfirmCargo := TDarkButton.Create(FCardOps);
   FBtnConfirmCargo.Parent        := FCardOps;
-  FBtnConfirmCargo.Caption       := 'KONFIRMASI KARGO';
+  FBtnConfirmCargo.Caption       := 'CONFIRM CARGO';
   FBtnConfirmCargo.ButtonStyle   := dbsDefault;
   FBtnConfirmCargo.ShowAccentBar := True;
   FBtnConfirmCargo.FontSizePt    := 8;
   FBtnConfirmCargo.OnClick       := @HandleConfirmCargoClick;
 
   // =========================================================================
-  // Card 3: PENGATURAN SIMULASI
+  // Card 3: SIMULATION SETTINGS
   // =========================================================================
   FCardSettings := TDarkPanel.Create(FHostPanel);
   FCardSettings.Parent          := FHostPanel;
   FCardSettings.ShowHeader      := True;
   FCardSettings.ShowAccentStrip := True;
   FCardSettings.AccentColor     := DARK_COL_BORDER_HI;
-  FCardSettings.HeaderText      := 'PENGATURAN SIMULASI';
+  FCardSettings.HeaderText      := 'SIMULATION SETTINGS';
 
   FTogGrid := TDarkToggleSwitch.Create(FCardSettings);
   FTogGrid.Parent   := FCardSettings;
-  FTogGrid.Caption  := 'Grid Latar';
+  FTogGrid.Caption  := 'Background Grid';
   FTogGrid.OnText   := 'ON';
   FTogGrid.OffText  := 'OFF';
   FTogGrid.OnColor  := DARK_COL_ACCENT_CYAN;
@@ -430,7 +431,7 @@ begin
 
   FTogLabels := TDarkToggleSwitch.Create(FCardSettings);
   FTogLabels.Parent   := FCardSettings;
-  FTogLabels.Caption  := 'Label Modul';
+  FTogLabels.Caption  := 'Module Labels';
   FTogLabels.OnText   := 'ON';
   FTogLabels.OffText  := 'OFF';
   FTogLabels.OnColor  := DARK_COL_ACCENT_CYAN;
@@ -439,7 +440,7 @@ begin
   FTogLabels.OnChange := @HandleLabelsToggle;
 
   FLblAutoPauseTitle := CreateCardLabel(FCardSettings, 8, False, False, DARK_COL_TEXT_SECONDARY, taLeftJustify);
-  FLblAutoPauseTitle.Caption := 'Jeda Otomatis:';
+  FLblAutoPauseTitle.Caption := 'Auto-Pause:';
 
   FBtnAutoPause := TDarkButton.Create(FCardSettings);
   FBtnAutoPause.Parent      := FCardSettings;
@@ -510,23 +511,24 @@ end;
 
 function TInspectorController.ShedPriorityCaption(APrio: TAutoShedPriority): string;
 begin
-  case Ord(APrio) of
-    0: Result := 'NON-ESENSIAL';
-    1: Result := 'RISET / LAB';
-    2: Result := 'SEIMBANG';
+  case APrio of
+    aspNonEssential:  Result := 'NON-ESSENTIAL';
+    aspResearchFirst: Result := 'RESEARCH FIRST';
+    aspCryoAndLabs:   Result := 'CRYO && LABS';
+    aspManualOnly:    Result := 'MANUAL ONLY';
   else
-    Result := 'OTOMATIS';
+    Result := 'NON-ESSENTIAL';
   end;
 end;
 
 function TInspectorController.AutoPauseCaption(AMode: TAutoPauseMode): string;
 begin
-  case Ord(AMode) of
-    0: Result := 'TIDAK AKTIF';
-    1: Result := 'PERINGATAN KRITIS';
-    2: Result := 'SEMUA KEJADIAN';
+  case AMode of
+    apmNever:    Result := 'OFF';
+    apmWarning:  Result := 'WARN && CRIT';
+    apmCritical: Result := 'CRITICAL ONLY';
   else
-    Result := 'KRITIS';
+    Result := 'CRITICAL ONLY';
   end;
 end;
 
@@ -597,7 +599,7 @@ begin
   Gap   := ADPI.Px(5);
   CardW := Max(120, AWidth - (Pad * 2));
 
-  // Balanced vertical split so all 3 cards (including Pengaturan Simulasi) fit completely
+  // Balanced vertical split so all 3 cards (including Simulation Settings) fit completely
   SetH  := ADPI.Px(112);
   OpsH  := ADPI.Px(160);
   InspH := Max(ADPI.Px(180), AHeight - SetH - OpsH - (Gap * 2) - (Pad * 2));
@@ -762,9 +764,9 @@ var
   HasDebris: Boolean;
   I: Integer;
 begin
-  FCardInspector.HeaderText := 'INSPEKTOR: STASIUN HELIOS-IV';
+  FCardInspector.HeaderText := 'INSPECTOR: HELIOS-IV STATION';
 
-  SetLabelFast(FLblKey1, 'Indeks Keamanan');
+  SetLabelFast(FLblKey1, 'Safety Index');
   SetLabelFast(FLblVal1, Format('%.1f%%', [ASnap.SafetyIndexPct]));
   if ASnap.SafetyIndexPct < 75.0 then
     SetLabelColorFast(FLblVal1, DARK_COL_ACCENT_RED)
@@ -773,7 +775,7 @@ begin
   else
     SetLabelColorFast(FLblVal1, DARK_COL_ACCENT_GREEN);
 
-  SetLabelFast(FLblKey2, 'Suhu Puncak');
+  SetLabelFast(FLblKey2, 'Peak Temp');
   SetLabelFast(FLblVal2, Format('%.1f °C', [ASnap.MaxModuleTempC]));
   if ASnap.MaxModuleTempC >= 38.0 then
     SetLabelColorFast(FLblVal2, DARK_COL_ACCENT_RED)
@@ -782,17 +784,17 @@ begin
   else
     SetLabelColorFast(FLblVal2, DARK_COL_TEXT_PRIMARY);
 
-  SetLabelFast(FLblKey3, 'Tekanan Kabin');
+  SetLabelFast(FLblKey3, 'Cabin Pressure');
   SetLabelFast(FLblVal3, Format('%.1f kPa', [ASnap.AvgPressureKpa]));
   SetLabelColorFast(FLblVal3, DARK_COL_TEXT_PRIMARY);
 
-  SetLabelFast(FLblKey4, 'Beban Daya');
+  SetLabelFast(FLblKey4, 'Power Load');
   SetLabelFast(FLblVal4, Format('%.1f / %.1f kW', [ASnap.TotalPowerLoadKw, ASnap.TotalPowerGenKw]));
   SetLabelColorFast(FLblVal4, DARK_COL_TEXT_PRIMARY);
 
   SetLabelFast(
     FLblExtraInfo,
-    Format('O2:%.0fkg H2O:%.0fL BB:%.0fkg SP:%.0fkg',
+    Format('O2:%.0fkg H2O:%.0fL FUEL:%.0fkg SP:%.0fkg',
       [ASnap.TotalO2StoredKg, ASnap.TotalWaterStoredL,
        ASnap.TotalHydrazineStoredKg, ASnap.TotalSparePartsStoredKg])
   );
@@ -816,9 +818,9 @@ var
   NeedsRep, IsEVA: Boolean;
 begin
   M := ASnap.Modules[AModIdx];
-  FCardInspector.HeaderText := 'INSPEKTOR: ' + ModuleTypeToCode(M.ModuleType);
+  FCardInspector.HeaderText := 'INSPECTOR: ' + ModuleTypeToCode(M.ModuleType);
 
-  SetLabelFast(FLblKey1, 'Integritas');
+  SetLabelFast(FLblKey1, 'Integrity');
   SetLabelFast(FLblVal1, Format('%.0f%%', [M.IntegrityPct]));
   if M.IntegrityPct < 50.0 then
     SetLabelColorFast(FLblVal1, DARK_COL_ACCENT_RED)
@@ -827,7 +829,7 @@ begin
   else
     SetLabelColorFast(FLblVal1, DARK_COL_ACCENT_GREEN);
 
-  SetLabelFast(FLblKey2, 'Suhu');
+  SetLabelFast(FLblKey2, 'Temperature');
   SetLabelFast(FLblVal2, Format('%.1f °C', [M.TemperatureC]));
   if M.TemperatureC >= 38.0 then
     SetLabelColorFast(FLblVal2, DARK_COL_ACCENT_RED)
@@ -836,7 +838,7 @@ begin
   else
     SetLabelColorFast(FLblVal2, DARK_COL_TEXT_PRIMARY);
 
-  SetLabelFast(FLblKey3, 'Tekanan');
+  SetLabelFast(FLblKey3, 'Pressure');
   if ModuleIsPressurized(M.ModuleType) then
   begin
     SetLabelFast(FLblVal3, Format('%.1f kPa', [M.PressureKpa]));
@@ -849,15 +851,15 @@ begin
   end
   else
   begin
-    SetLabelFast(FLblVal3, 'VAKUM');
+    SetLabelFast(FLblVal3, 'VACUUM');
     SetLabelColorFast(FLblVal3, DARK_COL_TEXT_MUTED);
   end;
 
-  SetLabelFast(FLblKey4, 'Beban Daya');
+  SetLabelFast(FLblKey4, 'Power Load');
   SetLabelFast(FLblVal4, Format('%.1f kW', [M.CurrentPowerDrawKw]));
   SetLabelColorFast(FLblVal4, DARK_COL_TEXT_PRIMARY);
 
-  // Cache adjacent bulkheads for BUKA / TUTUP buttons
+  // Cache adjacent bulkheads for OPEN / SEAL buttons
   FAdjBulkheadCount := 0;
   FAdjAnyOpen       := False;
   for I := 0 to ASnap.BulkheadCount - 1 do
@@ -884,7 +886,9 @@ begin
     if FSldPumpThrottle.Visible then
     begin
       FSldPumpThrottle.Enabled := M.PowerEnabled;
-      FSldPumpThrottle.SetValueSilent(Round(M.PumpThrottle * 100.0));
+      FSldPumpThrottle.SetValueSilent(
+        EnsureRange(Round(M.PumpThrottle * 100.0), Round(FSldPumpThrottle.MinValue), Round(FSldPumpThrottle.MaxValue))
+      );
     end;
   finally
     FUpdatingUI := False;
@@ -899,13 +903,14 @@ begin
   end;
 
   NeedsRep := (M.IntegrityPct < 99.5) or (M.EfficiencyPct < 99.5) or (M.HasLeak and M.LeakDetected);
-  IsEVA    := (M.ModuleType in [mtSolar, mtATCS]);
+  // Synchronized with uWorldManager.DoAssignCrewRepair: unpressurized modules require EVA
+  IsEVA    := not ModuleIsPressurized(M.ModuleType);
 
   FBtnRepair.Enabled := NeedsRep and (ASnap.CrewCount > 0) and (not (IsEVA and ASnap.TelemetryNoiseActive));
   if IsEVA and ASnap.TelemetryNoiseActive then
-    FBtnRepair.Caption := 'EVA TERKUNCI (BADAI SURYA)'
+    FBtnRepair.Caption := 'EVA LOCKED (SOLAR STORM)'
   else
-    FBtnRepair.Caption := 'TUGASKAN PERBAIKAN';
+    FBtnRepair.Caption := 'ASSIGN REPAIR';
 end;
 
 procedure TInspectorController.BindBulkheadInspector(const ASnap: TSimSnapshot; ABHIdx: Integer);
@@ -914,6 +919,7 @@ var
   IdxA, IdxB: Integer;
   CodeA, CodeB: string;
   PresA, PresB: Double;
+  BothPressurized: Boolean;
 begin
   BH   := ASnap.Bulkheads[ABHIdx];
   IdxA := FindModuleIndexByUID(ASnap, BH.ModuleAUID);
@@ -941,25 +947,30 @@ begin
     PresB := 0.0;
   end;
 
-  FCardInspector.HeaderText := Format('INSPEKTOR: SEKAT #%d', [BH.BulkheadID]);
+  BothPressurized := (IdxA >= 0) and (IdxB >= 0) and
+                     ModuleIsPressurized(ASnap.Modules[IdxA].ModuleType) and
+                     ModuleIsPressurized(ASnap.Modules[IdxB].ModuleType);
 
-  SetLabelFast(FLblKey1, 'Integritas Segel');
+  FCardInspector.HeaderText := Format('INSPECTOR: BULKHEAD #%d', [BH.BulkheadID]);
+
+  SetLabelFast(FLblKey1, 'Seal Integrity');
   SetLabelFast(FLblVal1, Format('%.0f%%', [BH.SealIntegrityPct]));
   SetLabelColorFast(FLblVal1, DARK_COL_ACCENT_GREEN);
 
-  SetLabelFast(FLblKey2, 'Tekanan ' + CodeA);
+  SetLabelFast(FLblKey2, CodeA + ' Pressure');
   SetLabelFast(FLblVal2, Format('%.1f kPa', [PresA]));
   SetLabelColorFast(FLblVal2, DARK_COL_TEXT_PRIMARY);
 
-  SetLabelFast(FLblKey3, 'Tekanan ' + CodeB);
+  SetLabelFast(FLblKey3, CodeB + ' Pressure');
   SetLabelFast(FLblVal3, Format('%.1f kPa', [PresB]));
   SetLabelColorFast(FLblVal3, DARK_COL_TEXT_PRIMARY);
 
-  SetLabelFast(FLblKey4, 'Selisih Tekanan');
+  SetLabelFast(FLblKey4, 'Pressure Delta');
   SetLabelFast(FLblVal4, Format('%.1f kPa', [Abs(PresA - PresB)]));
   SetLabelColorFast(FLblVal4, DARK_COL_TEXT_PRIMARY);
 
-  FBtnHatchOpen.Enabled  := True;
+  // Enforce vacuum safety interlock in UI
+  FBtnHatchOpen.Enabled  := BothPressurized;
   FBtnHatchClose.Enabled := True;
   FBtnHatchOpen.Active   := BH.IsOpen;
   FBtnHatchClose.Active  := not BH.IsOpen;
@@ -974,11 +985,21 @@ begin
                          (ASnap.TotalHydrazineStoredKg >= 2.0) and
                          (not ASnap.IsThrusterFiring);
 
-  FBtnConfirmCargo.Enabled := (ASnap.SimElapsedSec >= ASnap.NextCargoArrivalSec);
-  if FBtnConfirmCargo.Enabled then
-    FBtnConfirmCargo.ButtonStyle := dbsSuccess
+  if ASnap.CargoDelayPending then
+  begin
+    FBtnConfirmCargo.Enabled     := False;
+    FBtnConfirmCargo.Caption     := 'CARGO DELAYED';
+    FBtnConfirmCargo.ButtonStyle := dbsWarning;
+  end
   else
-    FBtnConfirmCargo.ButtonStyle := dbsDefault;
+  begin
+    FBtnConfirmCargo.Caption := 'CONFIRM CARGO';
+    FBtnConfirmCargo.Enabled := (ASnap.SimElapsedSec >= ASnap.NextCargoArrivalSec);
+    if FBtnConfirmCargo.Enabled then
+      FBtnConfirmCargo.ButtonStyle := dbsSuccess
+    else
+      FBtnConfirmCargo.ButtonStyle := dbsDefault;
+  end;
 end;
 
 procedure TInspectorController.UpdateFromSnapshot(const ASnap: TSimSnapshot);
@@ -1100,7 +1121,7 @@ begin
   FillChar(Cmd, SizeOf(Cmd), 0);
   Cmd.CmdType    := cmdSetCoolantPump;
   Cmd.TargetUID  := FTargetID;
-  Cmd.FloatParam := FSldPumpThrottle.Value * 0.01;
+  Cmd.FloatParam := EnsureRange(FSldPumpThrottle.Value * 0.01, DEF_PUMP_THROTTLE_MIN, DEF_PUMP_THROTTLE_MAX);
   PushCommand(Cmd, acUIClick);
 end;
 
@@ -1221,7 +1242,11 @@ end;
 
 procedure TInspectorController.HandleTargetOrbitChange(Sender: TObject);
 begin
-  FTargetOrbitKm := FSldTargetOrbit.Value;
+  FTargetOrbitKm := EnsureRange(
+    FSldTargetOrbit.Value,
+    FSldTargetOrbit.MinValue,
+    FSldTargetOrbit.MaxValue
+  );
 end;
 
 procedure TInspectorController.HandleReboostClick(Sender: TObject);

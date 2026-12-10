@@ -17,10 +17,10 @@ uses
 
 type
   { TDatabaseManager
-    Thread-safe Win32 SQLite3 connection manager for HELIOS-IV.
-    Loads bin\sqlite3.dll explicitly, configures WAL mode for low-latency
-    autosaves, initializes schema_init.sql natively, and provides prepared
-    TSQLQuery factories for TSaveLoadService. }
+    Thread-safe SQLite3 connection manager for HELIOS-IV.
+    Loads sqlite3.dll explicitly, enforces hardened WAL & security pragmas,
+    verifies schema v2 readiness (auto-backing up incompatible v1 DBs),
+    and provides prepared TSQLQuery factories for TSaveLoadService. }
   TDatabaseManager = class
   private
     FLock: TCriticalSection;
@@ -33,21 +33,25 @@ type
 
     function GetIsConnected: Boolean;
     function GetInTransaction: Boolean;
+    function GetLastError: string;
     function LoadSQLiteLibrary: Boolean;
     function ApplyConnectionPragmas: Boolean;
+    function CheckDatabaseIntegrity: Boolean;
     function ExecNativeSQL(const ASqlUtf8: UTF8String): Boolean;
     function ReadUtf8FileStripBOM(const AFilePath: string; out AContent: UTF8String): Boolean;
+    function IsSchemaV2Ready: Boolean;
+    function BackupAndResetDatabase: Boolean;
   public
     constructor Create(const ADllPath: string = '');
     destructor Destroy; override;
 
-    // Opens (or creates) the SQLite database file and applies Win32 WAL pragmas.
+    // Opens (or creates) the SQLite database file and applies hardened WAL pragmas.
     function Open(const ADatabasePath: string): Boolean;
 
-    // Closes active transactions and disconnects cleanly.
+    // Flushes WAL, closes active transactions, and disconnects cleanly.
     procedure Close;
 
-    // Ensures core tables exist; executes schema_init.sql if database is uninitialized.
+    // Ensures schema v2 tables/columns exist; auto-migrates legacy v1 DBs safely.
     function EnsureSchemaInitialized(const ASchemaFilePath: string): Boolean;
 
     // Executes a multi-statement SQL script natively via sqlite3_exec (must not be in transaction).
@@ -66,6 +70,7 @@ type
 
     // Lightweight metadata and scalar lookup helpers.
     function TableExists(const ATableName: string): Boolean;
+    function ColumnExists(const ATableName, AColumnName: string): Boolean;
     function GetScalarInt(const ASql: string; ADefault: Integer = 0): Integer;
     function GetScalarFloat(const ASql: string; ADefault: Double = 0.0): Double;
     function GetScalarString(const ASql: string; const ADefault: string = ''): string;
@@ -80,7 +85,7 @@ type
     property IsConnected: Boolean read GetIsConnected;
     property InTransaction: Boolean read GetInTransaction;
     property DatabasePath: string read FDatabasePath;
-    property LastError: string read FLastError;
+    property LastError: string read GetLastError;
     property Connection: TSQLite3Connection read FConn;
     property Transaction: TSQLTransaction read FTrans;
   end;
@@ -89,6 +94,7 @@ implementation
 
 const
   SQLITE_BUSY_TIMEOUT_MS = 5000;
+  MAX_SCHEMA_FILE_BYTES  = 1024 * 1024; // 1 MB safety cap
 
 { TDatabaseManager }
 
@@ -131,12 +137,32 @@ end;
 
 function TDatabaseManager.GetIsConnected: Boolean;
 begin
-  Result := FConn.Connected;
+  FLock.Acquire;
+  try
+    Result := FConn.Connected;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TDatabaseManager.GetInTransaction: Boolean;
 begin
-  Result := FTrans.Active;
+  FLock.Acquire;
+  try
+    Result := FTrans.Active;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TDatabaseManager.GetLastError: string;
+begin
+  FLock.Acquire;
+  try
+    Result := FLastError;
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TDatabaseManager.Lock;
@@ -210,15 +236,27 @@ function TDatabaseManager.ApplyConnectionPragmas: Boolean;
 const
   PRAGMA_INIT_SQL: UTF8String =
     'PRAGMA foreign_keys = ON;' + LineEnding +
+    'PRAGMA trusted_schema = OFF;' + LineEnding +
+    'PRAGMA cell_size_check = ON;' + LineEnding +
     'PRAGMA journal_mode = WAL;' + LineEnding +
     'PRAGMA synchronous = NORMAL;' + LineEnding +
     'PRAGMA temp_store = MEMORY;' + LineEnding +
-    'PRAGMA cache_size = -8000;'; // 8 MB page cache suited for Win32 footprint
+    'PRAGMA cache_size = -8000;'; // 8 MB page cache
 begin
   if Assigned(sqlite3_busy_timeout) and (FConn.Handle <> nil) then
     sqlite3_busy_timeout(Psqlite3(FConn.Handle), SQLITE_BUSY_TIMEOUT_MS);
 
   Result := ExecNativeSQL(PRAGMA_INIT_SQL);
+end;
+
+function TDatabaseManager.CheckDatabaseIntegrity: Boolean;
+var
+  Res: string;
+begin
+  Res := LowerCase(Trim(GetScalarString('PRAGMA quick_check(1);', '')));
+  Result := (Res = 'ok');
+  if not Result then
+    FLastError := 'SQLite integrity check failed: ' + Res;
 end;
 
 function TDatabaseManager.ReadUtf8FileStripBOM(
@@ -238,11 +276,16 @@ begin
     Exit;
   end;
 
-  FS := TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyWrite);
   try
-    Size := FS.Size;
-    if Size > 0 then
-    begin
+    FS := TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyWrite);
+    try
+      Size := FS.Size;
+      if (Size <= 0) or (Size > MAX_SCHEMA_FILE_BYTES) then
+      begin
+        FLastError := 'SQL schema file size out of safe bounds.';
+        Exit;
+      end;
+
       SetLength(RawBytes, Size);
       FS.ReadBuffer(RawBytes[1], Size);
       // Strip UTF-8 BOM if present so sqlite3_exec parses the first statement cleanly
@@ -252,13 +295,48 @@ begin
          (Byte(RawBytes[3]) = $BF) then
         Delete(RawBytes, 1, 3);
       AContent := UTF8String(RawBytes);
+      Result := True;
+    finally
+      FS.Free;
     end;
-    Result := True;
   except
     on E: Exception do
       FLastError := 'Failed reading SQL file: ' + E.Message;
   end;
-  FS.Free;
+end;
+
+function TDatabaseManager.IsSchemaV2Ready: Boolean;
+begin
+  Result := TableExists('save_slots') and
+            TableExists('station_modules') and
+            ColumnExists('save_slots', 'integrity_hash') and
+            ColumnExists('save_slots', 'schema_version') and
+            ColumnExists('station_modules', 'coolant_temp_c');
+end;
+
+function TDatabaseManager.BackupAndResetDatabase: Boolean;
+var
+  BackupPath: string;
+begin
+  Result := False;
+  if FDatabasePath = '' then
+    Exit;
+
+  Close;
+
+  if FileExists(FDatabasePath) then
+  begin
+    BackupPath := FDatabasePath + '.v1.bak';
+    if FileExists(BackupPath) then
+      DeleteFile(BackupPath);
+    RenameFile(FDatabasePath, BackupPath);
+  end;
+  if FileExists(FDatabasePath + '-wal') then
+    DeleteFile(FDatabasePath + '-wal');
+  if FileExists(FDatabasePath + '-shm') then
+    DeleteFile(FDatabasePath + '-shm');
+
+  Result := Open(FDatabasePath);
 end;
 
 function TDatabaseManager.Open(const ADatabasePath: string): Boolean;
@@ -293,6 +371,12 @@ begin
         Exit;
       end;
 
+      if not CheckDatabaseIntegrity then
+      begin
+        Close;
+        Exit;
+      end;
+
       Result := True;
     except
       on E: Exception do
@@ -322,6 +406,12 @@ begin
     if FConn.Connected then
     begin
       try
+        // Flush WAL frames back into main DB file cleanly before disconnect
+        ExecNativeSQL('PRAGMA wal_checkpoint(TRUNCATE);');
+      except
+      end;
+
+      try
         FConn.Connected := False;
       except
         // Suppress close exceptions during shutdown
@@ -345,9 +435,16 @@ begin
       Exit;
     end;
 
-    // Fast path: skip script execution if core table already exists
-    if TableExists('save_slots') then
+    // Fast path: verify v2 schema tables and integrity columns already exist
+    if IsSchemaV2Ready then
       Exit(True);
+
+    // Legacy v1 DB detected: archive backup and rebuild clean v2 database
+    if TableExists('save_slots') then
+    begin
+      if not BackupAndResetDatabase then
+        Exit;
+    end;
 
     if not ReadUtf8FileStripBOM(ASchemaFilePath, ScriptSql) then
       Exit;
@@ -482,7 +579,7 @@ begin
   Result := TSQLQuery.Create(nil);
   Result.DataBase := FConn;
   Result.Transaction := FTrans;
-  Result.UniDirectional := True; // Avoid unnecessary Win32 client-side row buffering
+  Result.UniDirectional := True; // Avoid unnecessary client-side row buffering
   if ASql <> '' then
     Result.SQL.Text := ASql;
 end;
@@ -509,6 +606,40 @@ begin
       except
         on E: Exception do
           FLastError := 'TableExists check failed: ' + E.Message;
+      end;
+    finally
+      Q.Free;
+      if StartedLocalTrans and FTrans.Active then
+        FTrans.Rollback;
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TDatabaseManager.ColumnExists(const ATableName, AColumnName: string): Boolean;
+var
+  Q: TSQLQuery;
+  StartedLocalTrans: Boolean;
+begin
+  Result := False;
+  FLock.Acquire;
+  try
+    if not FConn.Connected then
+      Exit;
+
+    StartedLocalTrans := not FTrans.Active;
+    Q := CreateQuery('SELECT 1 FROM pragma_table_info(:tbl) WHERE name = :col LIMIT 1;');
+    try
+      try
+        Q.ParamByName('tbl').AsString := ATableName;
+        Q.ParamByName('col').AsString := AColumnName;
+        Q.Open;
+        Result := not Q.EOF;
+        Q.Close;
+      except
+        on E: Exception do
+          FLastError := 'ColumnExists check failed: ' + E.Message;
       end;
     finally
       Q.Free;

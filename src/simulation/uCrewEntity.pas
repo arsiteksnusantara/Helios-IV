@@ -70,6 +70,7 @@ type
 
     // Metabolic & work efficiency queries (zero-allocation per-tick math).
     function IsWorkingHeavy: Boolean; inline;
+    function IsActivelyOutsideEVA: Boolean; inline;
     function IsFatigued(const ABalancing: TBalancingConfig): Boolean; inline;
     function NeedsRest(const ABalancing: TBalancingConfig): Boolean; inline;
     function CanPerformEVA(ASolarStormActive: Boolean; const ABalancing: TBalancingConfig): Boolean; inline;
@@ -94,7 +95,7 @@ type
     // Applies instantaneous trauma (e.g., space debris impact injury).
     procedure ApplyInjury(AStaminaLossPct: Double);
 
-    // Clamps stamina and progress bounds safely.
+    // Clamps stamina, progress, and enum bounds safely (NaN-safe).
     procedure ClampState; inline;
 
     property State: TCrewStateRec read FState;
@@ -120,12 +121,17 @@ const
   CO2_PENALTY_STAMINA_PCT_HR = 10.0;
   CO2_PENALTY_WORK_MULT      = 0.65;
   STORM_EXPOSED_DRAIN_PCT_HR = 18.0; // Blueprint 9.3A
-  CREW_SLOT_OFFSET_X: array[0..3] of Single = (-16.0, 16.0, -16.0, 16.0);
-  CREW_SLOT_OFFSET_Y: array[0..3] of Single = (-10.0, -10.0, 12.0, 12.0);
 
-function ClampD(AVal, AMin, AMax: Double): Double; inline;
+  // 6-slot visual grid so all 6 crew fit cleanly inside CORE during storm shelter
+  CREW_SLOT_COUNT = 6;
+  CREW_SLOT_OFFSET_X: array[0..CREW_SLOT_COUNT - 1] of Single = (-20.0,   0.0,  20.0, -20.0,  0.0, 20.0);
+  CREW_SLOT_OFFSET_Y: array[0..CREW_SLOT_COUNT - 1] of Single = (-10.0, -10.0, -10.0,  12.0, 12.0, 12.0);
+
+function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
 begin
-  if AVal < AMin then
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
     Result := AMin
   else if AVal > AMax then
     Result := AMax
@@ -148,7 +154,7 @@ begin
   FState.CrewID           := ACrewID;
   FState.CrewName         := ShortString(Copy(AName, 1, 32));
   FState.Specialty        := ShortString(Copy(ASpecialty, 1, 24));
-  FState.CurrentModuleUID := AStartModuleUID;
+  FState.CurrentModuleUID := Max(1, AStartModuleUID);
   FState.TargetModuleUID  := 0;
   FState.StaminaPct       := 100.0;
   FState.TaskType         := ctIdle;
@@ -237,6 +243,8 @@ end;
 
 procedure TCrewEntity.AssignRest(AHabModuleUID: Integer);
 begin
+  if AHabModuleUID <= 0 then
+    Exit;
   FState.TaskType := ctRest;
   FState.TargetModuleUID := AHabModuleUID;
   FState.TaskProgressPct := 0.0;
@@ -246,6 +254,8 @@ end;
 
 procedure TCrewEntity.AssignRepair(ATargetModuleUID: Integer; AIsEVA: Boolean);
 begin
+  if ATargetModuleUID <= 0 then
+    Exit;
   FState.TargetModuleUID := ATargetModuleUID;
   FState.TaskProgressPct := 0.0;
   FState.IsSheltered := False;
@@ -264,6 +274,8 @@ end;
 
 procedure TCrewEntity.AssignResearch(ALabModuleUID: Integer);
 begin
+  if ALabModuleUID <= 0 then
+    Exit;
   FState.TaskType := ctResearch;
   FState.TargetModuleUID := ALabModuleUID;
   FState.TaskProgressPct := 0.0;
@@ -273,11 +285,13 @@ end;
 
 procedure TCrewEntity.AssignShelter(AShelterModuleUID: Integer);
 begin
+  if AShelterModuleUID <= 0 then
+    Exit;
   FState.TaskType := ctShelter;
   FState.TargetModuleUID := AShelterModuleUID;
   FState.TaskProgressPct := 0.0;
   FState.IsEVA := False;
-  FState.IsSheltered := (FState.CurrentModuleUID = AShelterModuleUID);
+  FState.IsSheltered := (not FInTransit) and (FState.CurrentModuleUID = AShelterModuleUID);
 end;
 
 procedure TCrewEntity.CancelTask;
@@ -291,13 +305,13 @@ procedure TCrewEntity.BeginTransitHop(
   ADurationSec: Double
 );
 begin
+  if ANextModuleUID <= 0 then
+    Exit;
+
   FInTransit := True;
   FNextHopModuleUID := ANextModuleUID;
   FTransitElapsedSec := 0.0;
-  if ADurationSec > 0.5 then
-    FTransitDurationSec := ADurationSec
-  else
-    FTransitDurationSec := 0.5;
+  FTransitDurationSec := SafeClampD(ADurationSec, 0.5, 60.0, 6.0);
   FTransitStartPos := AFromPos;
   FTransitEndPos := AToPos;
   FState.VisualX := AFromPos.X;
@@ -308,14 +322,15 @@ function TCrewEntity.UpdateTransit(ADtSec: Double): Boolean;
 var
   T: Single;
 begin
-  if not FInTransit then
+  if (not FInTransit) or IsNan(ADtSec) or IsInfinite(ADtSec) or (ADtSec <= 0.0) then
     Exit(False);
 
   FTransitElapsedSec := FTransitElapsedSec + ADtSec;
   if FTransitElapsedSec >= FTransitDurationSec then
   begin
     FInTransit := False;
-    FState.CurrentModuleUID := FNextHopModuleUID;
+    if FNextHopModuleUID > 0 then
+      FState.CurrentModuleUID := FNextHopModuleUID;
     FNextHopModuleUID := 0;
     FState.VisualX := FTransitEndPos.X;
     FState.VisualY := FTransitEndPos.Y;
@@ -339,14 +354,24 @@ begin
   if FInTransit then
     Exit;
 
-  SlotIdx := ASlotIndex and 3;
+  SlotIdx := Abs(ASlotIndex) mod CREW_SLOT_COUNT;
   FState.VisualX := AModCenter.X + CREW_SLOT_OFFSET_X[SlotIdx];
   FState.VisualY := AModCenter.Y + CREW_SLOT_OFFSET_Y[SlotIdx];
 end;
 
 function TCrewEntity.IsWorkingHeavy: Boolean;
 begin
-  Result := FState.TaskType in [ctRepairInternal, ctRepairEVA];
+  Result := (not FInTransit) and
+            (FState.TaskType in [ctRepairInternal, ctRepairEVA]) and
+            (FState.CurrentModuleUID = FState.TargetModuleUID);
+end;
+
+function TCrewEntity.IsActivelyOutsideEVA: Boolean;
+begin
+  Result := FState.IsEVA and
+            (not FInTransit) and
+            (FState.TaskType = ctRepairEVA) and
+            (FState.CurrentModuleUID = FState.TargetModuleUID);
 end;
 
 function TCrewEntity.IsFatigued(const ABalancing: TBalancingConfig): Boolean;
@@ -380,7 +405,7 @@ begin
   if FState.StaminaPct < ABalancing.StaminaFatigueThreshold then
     Result := Result * ABalancing.FatigueWorkSpeedMultiplier;
 
-  if (ACurrentMod <> nil) and ACurrentMod.IsPressurized then
+  if (ACurrentMod <> nil) and ACurrentMod.IsPressurized and (not IsActivelyOutsideEVA) then
   begin
     // Blueprint 9.3C: Pressurized suit required below 60 kPa slows crew by 35%
     if ACurrentMod.State.PressureKpa < ABalancing.SuitRequiredPressureKpa then
@@ -400,6 +425,8 @@ function TCrewEntity.CalcO2ConsumptionKg(
   const ABalancing: TBalancingConfig
 ): Double;
 begin
+  if (ADtSec <= 0.0) or IsNan(ADtSec) then
+    Exit(0.0);
   if IsWorkingHeavy then
     Result := ABalancing.O2ConsumeWorkKgDay * (ADtSec * INV_SECONDS_PER_DAY)
   else
@@ -411,6 +438,8 @@ function TCrewEntity.CalcCO2ProductionKg(
   const ABalancing: TBalancingConfig
 ): Double;
 begin
+  if (ADtSec <= 0.0) or IsNan(ADtSec) then
+    Exit(0.0);
   if IsWorkingHeavy then
     Result := ABalancing.CO2ProduceWorkKgDay * (ADtSec * INV_SECONDS_PER_DAY)
   else
@@ -422,6 +451,8 @@ function TCrewEntity.CalcWaterConsumptionL(
   const ABalancing: TBalancingConfig
 ): Double;
 begin
+  if (ADtSec <= 0.0) or IsNan(ADtSec) then
+    Exit(0.0);
   if IsWorkingHeavy then
     Result := ABalancing.WaterConsumeWorkLDay * (ADtSec * INV_SECONDS_PER_DAY)
   else
@@ -446,42 +477,56 @@ var
   DeltaPerHr: Double;
   InHabOnline: Boolean;
   InRadiationShelter: Boolean;
+  OutsideEVA: Boolean;
 begin
-  InHabOnline := (ACurrentMod <> nil) and
+  if (ADtSec <= 0.0) or IsNan(ADtSec) or IsInfinite(ADtSec) then
+    Exit;
+
+  InHabOnline := (not FInTransit) and
+                 (ACurrentMod <> nil) and
                  (ACurrentMod.ModuleType = mtHab) and
                  ACurrentMod.EffectivePowerOnline;
 
-  InRadiationShelter := (ACurrentMod <> nil) and ACurrentMod.HasRadiationShelter;
+  InRadiationShelter := (not FInTransit) and
+                        (ACurrentMod <> nil) and
+                        ACurrentMod.HasRadiationShelter;
+
+  OutsideEVA := IsActivelyOutsideEVA;
   FState.IsSheltered := InRadiationShelter and (FState.TaskType = ctShelter);
 
   // Base task stamina rate (%/hr)
-  case FState.TaskType of
-    ctRest:
+  if FInTransit then
+    DeltaPerHr := -(ABalancing.StaminaDrainIdlePctHr * 1.5)
+  else
+  begin
+    case FState.TaskType of
+      ctRest:
+        if InHabOnline then
+          DeltaPerHr := ABalancing.StaminaRecoveryHabPctHr
+        else
+          DeltaPerHr := 6.0; // Slow makeshift rest outside powered HAB
+      ctRepairInternal:
+        DeltaPerHr := -ABalancing.StaminaDrainInternalWorkPctHr;
+      ctRepairEVA:
+        DeltaPerHr := -ABalancing.StaminaDrainEVAWorkPctHr;
+      ctResearch:
+        DeltaPerHr := -(ABalancing.StaminaDrainIdlePctHr * 2.5);
+      ctShelter:
+        if InRadiationShelter then
+          DeltaPerHr := -1.0
+        else
+          DeltaPerHr := -ABalancing.StaminaDrainIdlePctHr;
+    else
+      // ctIdle recovers passively if stationed inside powered HAB
       if InHabOnline then
-        DeltaPerHr := ABalancing.StaminaRecoveryHabPctHr
-      else
-        DeltaPerHr := 6.0; // Slow makeshift rest outside powered HAB
-    ctRepairInternal:
-      DeltaPerHr := -ABalancing.StaminaDrainInternalWorkPctHr;
-    ctRepairEVA:
-      DeltaPerHr := -ABalancing.StaminaDrainEVAWorkPctHr;
-    ctResearch:
-      DeltaPerHr := -(ABalancing.StaminaDrainIdlePctHr * 2.5);
-    ctShelter:
-      if InRadiationShelter then
-        DeltaPerHr := -1.0
+        DeltaPerHr := ABalancing.StaminaRecoveryHabPctHr * 0.5
       else
         DeltaPerHr := -ABalancing.StaminaDrainIdlePctHr;
-  else
-    // ctIdle recovers passively if stationed inside powered HAB
-    if InHabOnline then
-      DeltaPerHr := ABalancing.StaminaRecoveryHabPctHr * 0.5
-    else
-      DeltaPerHr := -ABalancing.StaminaDrainIdlePctHr;
+    end;
   end;
 
-  // Environmental hazards inside current cabin (Blueprint 8.4 & 9.3)
-  if (ACurrentMod <> nil) and ACurrentMod.IsPressurized and (not FState.IsEVA) then
+  // Environmental hazards inside current pressurized cabin (Blueprint 8.4 & 9.3)
+  if (ACurrentMod <> nil) and ACurrentMod.IsPressurized and (not OutsideEVA) then
   begin
     if ACurrentMod.State.PressureKpa < ABalancing.HypoxiaWarningPressureKpa then
       DeltaPerHr := DeltaPerHr - ABalancing.HypoxiaStaminaDrainPctHr;
@@ -494,24 +539,38 @@ begin
   if ASolarStormActive and (not InRadiationShelter) then
     DeltaPerHr := DeltaPerHr - STORM_EXPOSED_DRAIN_PCT_HR;
 
-  FState.StaminaPct := ClampD(
+  FState.StaminaPct := SafeClampD(
     FState.StaminaPct + (DeltaPerHr * (ADtSec * INV_SECONDS_PER_HOUR)),
     0.0,
-    100.0
+    100.0,
+    FState.StaminaPct
   );
 end;
 
 procedure TCrewEntity.ApplyInjury(AStaminaLossPct: Double);
 begin
-  if AStaminaLossPct > 0.0 then
-    FState.StaminaPct := ClampD(FState.StaminaPct - AStaminaLossPct, 0.0, 100.0);
+  if (not IsNan(AStaminaLossPct)) and (not IsInfinite(AStaminaLossPct)) and (AStaminaLossPct > 0.0) then
+    FState.StaminaPct := SafeClampD(FState.StaminaPct - AStaminaLossPct, 0.0, 100.0, 0.0);
 end;
 
 procedure TCrewEntity.ClampState;
 begin
-  FState.StaminaPct      := ClampD(FState.StaminaPct, 0.0, 100.0);
-  FState.TaskProgressPct := ClampD(FState.TaskProgressPct, 0.0, 100.0);
+  if (Ord(FState.TaskType) < Ord(Low(TCrewTaskType))) or
+     (Ord(FState.TaskType) > Ord(High(TCrewTaskType))) then
+    FState.TaskType := ctIdle;
+
+  if FState.CurrentModuleUID <= 0 then
+    FState.CurrentModuleUID := 1;
+  if FState.TargetModuleUID < 0 then
+    FState.TargetModuleUID := 0;
+
+  FState.StaminaPct      := SafeClampD(FState.StaminaPct, 0.0, 100.0, 100.0);
+  FState.TaskProgressPct := SafeClampD(FState.TaskProgressPct, 0.0, 100.0, 0.0);
+
+  if IsNan(FState.VisualX) or IsInfinite(FState.VisualX) then
+    FState.VisualX := 0.0;
+  if IsNan(FState.VisualY) or IsInfinite(FState.VisualY) then
+    FState.VisualY := 0.0;
 end;
 
 end.
-

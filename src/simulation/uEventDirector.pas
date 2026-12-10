@@ -38,8 +38,9 @@ type
 
   { TEventDirector
     Probabilistic crisis & anomaly director for HELIOS-IV (Blueprint Section 9).
-    Enforces grace periods, global/per-event cooldowns, weekly escalation,
-    anti-drought protection, and orbit-scenario multipliers with zero per-tick
+    Enforces per-scenario grace periods, global/per-event cooldowns, capped
+    weekly escalation & anti-drought protection, anti-soft-lock EVA guarding
+    during solar storms, and orbit-scenario multipliers with zero per-tick
     heap allocations. }
   TEventDirector = class
   private
@@ -62,6 +63,7 @@ type
       ATargetModuleUID: Integer = 0
     ); inline;
 
+    function SafeClampD(AVal, AMin, AMax, ADefault: Double): Double; inline;
     function RandRange(AMin, AMax: Double): Double; inline;
     function HasActiveEventOfType(AEventType: TEventType): Boolean;
     function FindActiveEventIndex(AEventType: TEventType): Integer;
@@ -81,24 +83,24 @@ type
       AUseTypeFilter: Boolean
     ): TModuleEntity;
 
-    procedure TriggerSolarStorm(
+    function TriggerSolarStorm(
       const AConfig: TEventDirectorConfig;
       var AStepRes: TEventStepResult
-    );
-    procedure TriggerMicrometeoroid(
+    ): Boolean;
+    function TriggerMicrometeoroid(
       AStation: TStationModel;
       const AConfig: TEventDirectorConfig;
       var AStepRes: TEventStepResult
-    );
-    procedure TriggerMicroLeak(
+    ): Boolean;
+    function TriggerMicroLeak(
       AStation: TStationModel;
       const AConfig: TEventDirectorConfig;
       var AStepRes: TEventStepResult
-    );
-    procedure TriggerSpaceDebris(
+    ): Boolean;
+    function TriggerSpaceDebris(
       const AConfig: TEventDirectorConfig;
       var AStepRes: TEventStepResult
-    );
+    ): Boolean;
     procedure ResolveSpaceDebrisImpact(
       AStation: TStationModel;
       ACollisionRiskPct: Double;
@@ -118,7 +120,7 @@ type
     // Resets all active events, cooldowns, and accumulators for a new mission.
     procedure Reset;
 
-    // Restores persisted director state from SQLite save data.
+    // Restores persisted director state from SQLite save data (NaN-safe).
     procedure LoadFromState(
       const ASnap: TSimSnapshot;
       ADroughtElapsedSec, AGlobalCooldownSec: Double;
@@ -147,6 +149,9 @@ type
     // Returns True if a solar radiation storm is currently active (post lead-time).
     function IsSolarStormActive: Boolean;
 
+    // Returns True if a solar radiation storm is incoming or active.
+    function IsSolarStormActiveOrIncoming: Boolean;
+
     // Returns True if an unresolved space debris conjunction warning is active.
     function IsDebrisWarningActive: Boolean;
 
@@ -174,8 +179,8 @@ const
   INV_SECONDS_PER_HOUR          = 1.0 / SECONDS_PER_HOUR;
   INV_SECONDS_PER_DAY           = 1.0 / SECONDS_PER_DAY;
 
-  // Blueprint 9.2 & 9.3 numerical parameters
-  STORM_LEAD_TIME_SEC           = 30.0 * SECONDS_PER_MINUTE;
+  // Synchronized with events_config.json v2
+  STORM_LEAD_TIME_SEC           = 45.0 * SECONDS_PER_MINUTE;
   STORM_DUR_MIN_SEC             = 3.0 * SECONDS_PER_HOUR;
   STORM_DUR_MAX_SEC             = 8.0 * SECONDS_PER_HOUR;
   STORM_SAFETY_PENALTY_PTS_HR   = 15.0;
@@ -188,7 +193,7 @@ const
   DEBRIS_LEAD_MAX_SEC           = 90.0 * SECONDS_PER_MINUTE;
   DEBRIS_RISK_MIN_PCT           = 25.0;
   DEBRIS_RISK_MAX_PCT           = 45.0;
-  DEBRIS_CREW_INJURY_STAMINA    = 60.0;
+  DEBRIS_CREW_INJURY_STAMINA    = 50.0;
 
   CARGO_DELAY_LEAD_SEC          = 24.0 * SECONDS_PER_HOUR;
 
@@ -199,6 +204,18 @@ begin
   inherited Create;
   FOnNotify := nil;
   Reset;
+end;
+
+function TEventDirector.SafeClampD(AVal, AMin, AMax, ADefault: Double): Double;
+begin
+  if IsNan(AVal) or IsInfinite(AVal) then
+    Result := ADefault
+  else if AVal < AMin then
+    Result := AMin
+  else if AVal > AMax then
+    Result := AMax
+  else
+    Result := AVal;
 end;
 
 procedure TEventDirector.Reset;
@@ -220,25 +237,41 @@ procedure TEventDirector.LoadFromState(
   const ACooldowns: array of Double
 );
 var
-  I, MaxUID: Integer;
+  I, MaxUID, OutIdx: Integer;
   ET: TEventType;
+  Ev: TActiveEventRec;
 begin
   Reset;
-  FDroughtElapsedSec := Max(0.0, ADroughtElapsedSec);
-  FGlobalCooldownSec := Max(0.0, AGlobalCooldownSec);
+  FDroughtElapsedSec := SafeClampD(ADroughtElapsedSec, 0.0, 1e9, 0.0);
+  FGlobalCooldownSec := SafeClampD(AGlobalCooldownSec, 0.0, 1e7, 0.0);
 
   for ET := Low(TEventType) to High(TEventType) do
     if Ord(ET) <= High(ACooldowns) then
-      FEventCooldowns[ET] := Max(0.0, ACooldowns[Ord(ET)]);
+      FEventCooldowns[ET] := SafeClampD(ACooldowns[Ord(ET)], 0.0, 1e7, 0.0);
 
   MaxUID := 0;
-  FActiveEventCount := Min(ASnap.ActiveEventCount, MAX_ACTIVE_EVENTS);
-  for I := 0 to FActiveEventCount - 1 do
+  OutIdx := 0;
+  for I := 0 to Min(ASnap.ActiveEventCount, MAX_ACTIVE_EVENTS) - 1 do
   begin
-    FActiveEvents[I] := ASnap.ActiveEvents[I];
-    if FActiveEvents[I].EventUID > MaxUID then
-      MaxUID := FActiveEvents[I].EventUID;
+    Ev := ASnap.ActiveEvents[I];
+    if (not Ev.IsActive) or
+       (Ord(Ev.EventType) < Ord(Low(TEventType))) or
+       (Ord(Ev.EventType) > Ord(High(TEventType))) then
+      Continue;
+
+    Ev.LeadTimeRemSec   := SafeClampD(Ev.LeadTimeRemSec, 0.0, 1e6, 0.0);
+    Ev.DurationRemSec   := SafeClampD(Ev.DurationRemSec, 0.0, 1e6, 0.0);
+    Ev.CollisionRiskPct := SafeClampD(Ev.CollisionRiskPct, 0.0, 100.0, 0.0);
+    if Ev.EventUID <= 0 then
+      Ev.EventUID := MaxUID + 1;
+    if Ev.EventUID > MaxUID then
+      MaxUID := Ev.EventUID;
+
+    FActiveEvents[OutIdx] := Ev;
+    Inc(OutIdx);
   end;
+
+  FActiveEventCount := OutIdx;
   FNextEventUID := MaxUID + 1;
 end;
 
@@ -307,11 +340,11 @@ begin
   begin
     EventUID         := FNextEventUID;
     EventType        := AEventType;
-    Severity         := ASeverity;
-    TargetModuleUID  := ATargetModuleUID;
-    LeadTimeRemSec   := Max(0.0, ALeadTimeSec);
-    DurationRemSec   := Max(0.0, ADurationSec);
-    CollisionRiskPct := ACollisionRiskPct;
+    Severity         := EnsureRange(ASeverity, 0, 3);
+    TargetModuleUID  := Max(0, ATargetModuleUID);
+    LeadTimeRemSec   := SafeClampD(ALeadTimeSec, 0.0, 1e6, 0.0);
+    DurationRemSec   := SafeClampD(ADurationSec, 0.0, 1e6, 0.0);
+    CollisionRiskPct := SafeClampD(ACollisionRiskPct, 0.0, 100.0, 0.0);
     IsActive         := True;
   end;
 
@@ -369,13 +402,14 @@ begin
     Result := Candidates[Random(CandCount)];
 end;
 
-procedure TEventDirector.TriggerSolarStorm(
+function TEventDirector.TriggerSolarStorm(
   const AConfig: TEventDirectorConfig;
   var AStepRes: TEventStepResult
-);
+): Boolean;
 var
   DurSec: Double;
 begin
+  Result := False;
   DurSec := RandRange(STORM_DUR_MIN_SEC, STORM_DUR_MAX_SEC);
   if AddActiveEvent(etSolarStorm, 2, 0, STORM_LEAD_TIME_SEC, DurSec, 0.0) >= 0 then
   begin
@@ -384,30 +418,39 @@ begin
     Inc(AStepRes.TriggeredEventCount);
     EmitNotice(
       asWarning,
-      'WARNING: Solar radiation storm detected! Impact in 30 min. Shelter crew in CORE and consider folding arrays.',
+      'WARNING: Solar radiation storm detected! Impact in 45 min. Shelter crew in CORE and consider folding arrays.',
       0
     );
+    Result := True;
   end;
 end;
 
-procedure TEventDirector.TriggerMicrometeoroid(
+function TEventDirector.TriggerMicrometeoroid(
   AStation: TStationModel;
   const AConfig: TEventDirectorConfig;
   var AStepRes: TEventStepResult
-);
+): Boolean;
 var
   Roll, LossPct: Double;
   TargetMod: TModuleEntity;
+  BlockEVA: Boolean;
 begin
-  Roll := Random;
+  Result := False;
+  BlockEVA := AConfig.BlockEVAImpactDuringSolarStorm and IsSolarStormActiveOrIncoming;
+
+  // Prevent unsolvable radiator/solar EVA lockouts during an active or incoming solar storm
+  if BlockEVA then
+    Roll := 0.85
+  else
+    Roll := Random;
 
   if Roll < 0.35 then
   begin
-    // Profile 1 (35%): Radiator impact (ATCS or CORE), -30%..-45% integrity
+    // Profile 1 (35%): Radiator impact (ATCS or CORE), -25%..-40% integrity
     TargetMod := PickRandomModuleByFilter(AStation, False, False, mtATCS, mtCore, True);
     if TargetMod <> nil then
     begin
-      LossPct := RandRange(30.0, 45.0);
+      LossPct := RandRange(25.0, 40.0);
       TargetMod.ApplyDamage(LossPct, 0.0);
       AStepRes.AnyCriticalTriggered := True;
       EmitNotice(
@@ -416,6 +459,7 @@ begin
           [ModuleTypeToCode(TargetMod.ModuleType), LossPct]),
         TargetMod.UID
       );
+      Result := True;
     end;
   end
   else if Roll < 0.70 then
@@ -433,6 +477,7 @@ begin
           [ModuleTypeToCode(TargetMod.ModuleType), LossPct]),
         TargetMod.UID
       );
+      Result := True;
     end;
   end
   else
@@ -465,22 +510,27 @@ begin
           TargetMod.UID
         );
       end;
+      Result := True;
     end;
   end;
 
-  FEventCooldowns[etMicrometeoroid] := AConfig.CooldownDays[etMicrometeoroid] * SECONDS_PER_DAY;
-  Inc(AStepRes.TriggeredEventCount);
+  if Result then
+  begin
+    FEventCooldowns[etMicrometeoroid] := AConfig.CooldownDays[etMicrometeoroid] * SECONDS_PER_DAY;
+    Inc(AStepRes.TriggeredEventCount);
+  end;
 end;
 
-procedure TEventDirector.TriggerMicroLeak(
+function TEventDirector.TriggerMicroLeak(
   AStation: TStationModel;
   const AConfig: TEventDirectorConfig;
   var AStepRes: TEventStepResult
-);
+): Boolean;
 var
   TargetMod: TModuleEntity;
   Sev: TLeakSeverity;
 begin
+  Result := False;
   TargetMod := PickRandomModuleByFilter(AStation, True, True, mtCore, mtCore, False);
   if TargetMod = nil then
     Exit;
@@ -516,15 +566,18 @@ begin
       TargetMod.UID
     );
   end;
+
+  Result := True;
 end;
 
-procedure TEventDirector.TriggerSpaceDebris(
+function TEventDirector.TriggerSpaceDebris(
   const AConfig: TEventDirectorConfig;
   var AStepRes: TEventStepResult
-);
+): Boolean;
 var
   LeadSec, RiskPct: Double;
 begin
+  Result := False;
   LeadSec := RandRange(DEBRIS_LEAD_MIN_SEC, DEBRIS_LEAD_MAX_SEC);
   RiskPct := RandRange(DEBRIS_RISK_MIN_PCT, DEBRIS_RISK_MAX_PCT);
 
@@ -539,6 +592,7 @@ begin
         [LeadSec / 60.0, RiskPct]),
       0
     );
+    Result := True;
   end;
 end;
 
@@ -549,10 +603,11 @@ procedure TEventDirector.ResolveSpaceDebrisImpact(
 );
 var
   TargetMod: TModuleEntity;
-  LossPct: Double;
+  LossPct, SafeRisk: Double;
   I: Integer;
 begin
-  if (Random * 100.0) >= ACollisionRiskPct then
+  SafeRisk := SafeClampD(ACollisionRiskPct, 0.0, 100.0, DEBRIS_RISK_MIN_PCT);
+  if (Random * 100.0) >= SafeRisk then
   begin
     EmitNotice(
       asInfo,
@@ -562,21 +617,22 @@ begin
     Exit;
   end;
 
-  // Blueprint 9.3D: Heavy hit (-60..-85% integrity, severe leak, local power cut, crew injury)
+  // Synchronized with events_config.json v2 (-55..-80% integrity, severe leak, power cut, -50% crew stamina)
   TargetMod := PickRandomModuleByFilter(AStation, False, False, mtCore, mtCore, False);
   if TargetMod = nil then
     Exit;
 
-  LossPct := RandRange(60.0, 85.0);
+  LossPct := RandRange(55.0, 80.0);
   TargetMod.ApplyDamage(LossPct, LossPct * 0.5);
   TargetMod.SetPowerEnabled(False);
 
   if TargetMod.IsPressurized then
     TargetMod.TriggerLeak(lsSevere, True);
 
-  // Injure any crew inside the struck module
+  // Injure any crew currently inside the struck module
   for I := 0 to AStation.CrewCount - 1 do
-    if (not AStation.Crew[I].IsEVA) and (AStation.Crew[I].CurrentModuleUID = TargetMod.UID) then
+    if (not AStation.Crew[I].IsActivelyOutsideEVA) and
+       (AStation.Crew[I].CurrentModuleUID = TargetMod.UID) then
       AStation.Crew[I].ApplyInjury(DEBRIS_CREW_INJURY_STAMINA);
 
   AStepRes.AnyCriticalTriggered := True;
@@ -597,8 +653,8 @@ procedure TEventDirector.EvaluateScheduledEvents(
 );
 var
   ScenCfg: TOrbitScenarioConfig;
-  MaxConc, WeekIdx, LowIntegMods, I: Integer;
-  ChecksPerDay, EscalationMult, DroughtDays, DroughtBonus: Double;
+  MaxConc, WeekIdx, LowIntegMods, I, StartSlot, Slot: Integer;
+  ChecksPerDay, EscalationMult, MaxEscMult, DroughtDays, DroughtBonus, MaxDroughtBonus: Double;
   DailyProb, StepProb: Double;
   Triggered: Boolean;
 begin
@@ -610,85 +666,87 @@ begin
   if (FActiveEventCount >= MaxConc) or (FGlobalCooldownSec > 0.0) then
     Exit;
 
-  // Blueprint 9.1: Divide daily probability evenly across 4 evaluations/day (every 6h)
+  // Divide daily probability evenly across evaluations/day (default: 4 checks every 6h)
   ChecksPerDay := 24.0 / Max(1.0, AConfig.EvaluationIntervalHours);
 
-  // Weekly escalation (+15% relative per week starting Week 2)
+  // Capped weekly escalation (+15% relative per week starting Week 2, capped for Endless mode)
   WeekIdx := Max(0, (ASimDay - 1) div 7);
-  EscalationMult := 1.0 + (WeekIdx * (AConfig.WeeklyEscalationRelPct * 0.01));
+  MaxEscMult := Max(1.0, AConfig.MaxEscalationMultiplier);
+  EscalationMult := Min(MaxEscMult, 1.0 + (WeekIdx * (AConfig.WeeklyEscalationRelPct * 0.01)));
 
-  // Drought protection (+2% daily prob per day past 5 quiet days)
+  // Capped drought protection (+2% daily prob per day past threshold)
   DroughtDays := FDroughtElapsedSec * INV_SECONDS_PER_DAY;
+  MaxDroughtBonus := Max(0.0, AConfig.DroughtMaxBonusPct * 0.01);
   if DroughtDays >= AConfig.DroughtThresholdDays then
-    DroughtBonus := (DroughtDays - AConfig.DroughtThresholdDays + 1.0) * (AConfig.DroughtBonusPctPerDay * 0.01)
+    DroughtBonus := Min(
+      MaxDroughtBonus,
+      (DroughtDays - AConfig.DroughtThresholdDays + 1.0) * (AConfig.DroughtBonusPctPerDay * 0.01)
+    )
   else
     DroughtBonus := 0.0;
 
+  // Randomize evaluation order to eliminate positional bias toward earlier event types
+  StartSlot := Random(4);
   Triggered := False;
 
-  // 1. Solar Radiation Storm
-  if (not Triggered) and
-     (FEventCooldowns[etSolarStorm] <= 0.0) and
-     (not HasActiveEventOfType(etSolarStorm)) then
+  for I := 0 to 3 do
   begin
-    DailyProb := (AConfig.BaseDailyProb[etSolarStorm] + DroughtBonus) *
-                 ScenCfg.EventMultipliers[etSolarStorm] * EscalationMult;
-    StepProb := Min(0.85, DailyProb / ChecksPerDay);
-    if Random < StepProb then
-    begin
-      TriggerSolarStorm(AConfig, AStepRes);
-      Triggered := True;
-    end;
-  end;
+    if Triggered then
+      Break;
 
-  // 2. Micrometeoroid Impact (scales with station aerodynamic drag area)
-  if (not Triggered) and (FEventCooldowns[etMicrometeoroid] <= 0.0) then
-  begin
-    DailyProb := (AConfig.BaseDailyProb[etMicrometeoroid] +
-                  (AStation.GetTotalDragAreaM2 * MICROMET_DRAG_PROB_PER_M2) +
-                  DroughtBonus) *
-                 ScenCfg.EventMultipliers[etMicrometeoroid] * EscalationMult;
-    StepProb := Min(0.85, DailyProb / ChecksPerDay);
-    if Random < StepProb then
-    begin
-      TriggerMicrometeoroid(AStation, AConfig, AStepRes);
-      Triggered := True;
-    end;
-  end;
+    Slot := (StartSlot + I) and 3;
+    case Slot of
+      0: // Solar Radiation Storm
+        if (FEventCooldowns[etSolarStorm] <= 0.0) and
+           (not HasActiveEventOfType(etSolarStorm)) then
+        begin
+          DailyProb := (AConfig.BaseDailyProb[etSolarStorm] + DroughtBonus) *
+                       ScenCfg.EventMultipliers[etSolarStorm] * EscalationMult;
+          StepProb := Min(0.85, DailyProb / ChecksPerDay);
+          if Random < StepProb then
+            Triggered := TriggerSolarStorm(AConfig, AStepRes);
+        end;
 
-  // 3. Micro-Hull Leak (bonus +3% per pressurized module below 80% integrity)
-  if (not Triggered) and (FEventCooldowns[etMicroLeak] <= 0.0) then
-  begin
-    LowIntegMods := 0;
-    for I := 0 to AStation.ModuleCount - 1 do
-      if AStation.Modules[I].IsPressurized and
-         (AStation.Modules[I].State.IntegrityPct < LEAK_LOW_INTEG_THRESHOLD_PCT) then
-        Inc(LowIntegMods);
+      1: // Micrometeoroid Impact (scales with station aerodynamic drag area)
+        if FEventCooldowns[etMicrometeoroid] <= 0.0 then
+        begin
+          DailyProb := (AConfig.BaseDailyProb[etMicrometeoroid] +
+                        (AStation.GetTotalDragAreaM2 * MICROMET_DRAG_PROB_PER_M2) +
+                        DroughtBonus) *
+                       ScenCfg.EventMultipliers[etMicrometeoroid] * EscalationMult;
+          StepProb := Min(0.85, DailyProb / ChecksPerDay);
+          if Random < StepProb then
+            Triggered := TriggerMicrometeoroid(AStation, AConfig, AStepRes);
+        end;
 
-    DailyProb := (AConfig.BaseDailyProb[etMicroLeak] +
-                  (LowIntegMods * LEAK_LOW_INTEG_BONUS_PROB) +
-                  DroughtBonus) *
-                 ScenCfg.EventMultipliers[etMicroLeak] * EscalationMult;
-    StepProb := Min(0.85, DailyProb / ChecksPerDay);
-    if Random < StepProb then
-    begin
-      TriggerMicroLeak(AStation, AConfig, AStepRes);
-      Triggered := True;
-    end;
-  end;
+      2: // Micro-Hull Leak (bonus +3% per pressurized module below 80% integrity)
+        if FEventCooldowns[etMicroLeak] <= 0.0 then
+        begin
+          LowIntegMods := 0;
+          for Slot := 0 to AStation.ModuleCount - 1 do
+            if AStation.Modules[Slot].IsPressurized and
+               (AStation.Modules[Slot].State.IntegrityPct < LEAK_LOW_INTEG_THRESHOLD_PCT) then
+              Inc(LowIntegMods);
 
-  // 4. Space Debris Conjunction
-  if (not Triggered) and
-     (FEventCooldowns[etSpaceDebris] <= 0.0) and
-     (not HasActiveEventOfType(etSpaceDebris)) then
-  begin
-    DailyProb := (AConfig.BaseDailyProb[etSpaceDebris] + DroughtBonus) *
-                 ScenCfg.EventMultipliers[etSpaceDebris] * EscalationMult;
-    StepProb := Min(0.85, DailyProb / ChecksPerDay);
-    if Random < StepProb then
-    begin
-      TriggerSpaceDebris(AConfig, AStepRes);
-      Triggered := True;
+          DailyProb := (AConfig.BaseDailyProb[etMicroLeak] +
+                        (LowIntegMods * LEAK_LOW_INTEG_BONUS_PROB) +
+                        DroughtBonus) *
+                       ScenCfg.EventMultipliers[etMicroLeak] * EscalationMult;
+          StepProb := Min(0.85, DailyProb / ChecksPerDay);
+          if Random < StepProb then
+            Triggered := TriggerMicroLeak(AStation, AConfig, AStepRes);
+        end;
+
+      3: // Space Debris Conjunction
+        if (FEventCooldowns[etSpaceDebris] <= 0.0) and
+           (not HasActiveEventOfType(etSpaceDebris)) then
+        begin
+          DailyProb := (AConfig.BaseDailyProb[etSpaceDebris] + DroughtBonus) *
+                       ScenCfg.EventMultipliers[etSpaceDebris] * EscalationMult;
+          StepProb := Min(0.85, DailyProb / ChecksPerDay);
+          if Random < StepProb then
+            Triggered := TriggerSpaceDebris(AConfig, AStepRes);
+        end;
     end;
   end;
 
@@ -773,6 +831,11 @@ begin
   Result := (Idx >= 0) and (FActiveEvents[Idx].LeadTimeRemSec <= 0.0);
 end;
 
+function TEventDirector.IsSolarStormActiveOrIncoming: Boolean;
+begin
+  Result := FindActiveEventIndex(etSolarStorm) >= 0;
+end;
+
 function TEventDirector.IsDebrisWarningActive: Boolean;
 begin
   Result := FindActiveEventIndex(etSpaceDebris) >= 0;
@@ -788,15 +851,19 @@ procedure TEventDirector.Step(
   out AResult: TEventStepResult
 );
 var
-  I: Integer;
+  I, GraceDays: Integer;
   ET: TEventType;
   EvalIntervalSec: Double;
   ModEnt: TModuleEntity;
   PrevLead: Double;
 begin
   FillChar(AResult, SizeOf(AResult), 0);
-  if (AStation = nil) or (ADtSec <= 0.0) then
+  if (AStation = nil) or IsNan(ADtSec) or IsInfinite(ADtSec) or (ADtSec <= 0.0) then
     Exit;
+
+  GraceDays := AConfig.Scenarios[AScenario].GracePeriodDays;
+  if GraceDays <= 0 then
+    GraceDays := AConfig.GracePeriodDays;
 
   // 1. Tick down global & per-event cooldowns
   if FGlobalCooldownSec > 0.0 then
@@ -806,8 +873,8 @@ begin
     if FEventCooldowns[ET] > 0.0 then
       FEventCooldowns[ET] := Max(0.0, FEventCooldowns[ET] - ADtSec);
 
-  // Track quiet drought duration only after grace period
-  if (ASimDay > AConfig.GracePeriodDays) and (FActiveEventCount = 0) then
+  // Track quiet drought duration only after scenario grace period
+  if (ASimDay > GraceDays) and (FActiveEventCount = 0) then
     FDroughtElapsedSec := FDroughtElapsedSec + ADtSec;
 
   // 2. Advance active timed events (walk backwards so removals are safe)
@@ -866,20 +933,23 @@ begin
     end;
   end;
 
-  // 3. Apply radiation storm safety score penalty for any crew outside CORE shelter
+  // 3. Apply radiation storm safety score penalty for any crew outside CORE shelter or in transit
   if AResult.SolarStormActive then
   begin
     for I := 0 to AStation.CrewCount - 1 do
     begin
       ModEnt := AStation.FindModuleByUID(AStation.Crew[I].CurrentModuleUID);
-      if (ModEnt = nil) or (not ModEnt.HasRadiationShelter) then
+      if AStation.Crew[I].InTransit or
+         AStation.Crew[I].IsActivelyOutsideEVA or
+         (ModEnt = nil) or
+         (not ModEnt.HasRadiationShelter) then
         AResult.SafetyPenaltyPoints := AResult.SafetyPenaltyPoints +
           (STORM_SAFETY_PENALTY_PTS_HR * (ADtSec * INV_SECONDS_PER_HOUR));
     end;
   end;
 
-  // 4. Periodic probabilistic evaluation (Blueprint 9.1: every 6 sim-hours post-grace)
-  if ASimDay > AConfig.GracePeriodDays then
+  // 4. Periodic probabilistic evaluation (every 6 sim-hours post-grace)
+  if ASimDay > GraceDays then
   begin
     EvalIntervalSec := Max(60.0, AConfig.EvaluationIntervalHours * SECONDS_PER_HOUR);
     FEvalAccumulatorSec := FEvalAccumulatorSec + ADtSec;
@@ -894,4 +964,3 @@ begin
 end;
 
 end.
-
