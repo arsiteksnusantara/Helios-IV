@@ -1,0 +1,129 @@
+{
+  "_meta": {
+    "config_id": "helios4_balancing",
+    "schema_version": 2,
+    "rules_profile": "official_standard",
+    "integrity_algorithm": "SHA256_SALTED",
+    "integrity_hash": "COMPUTE_AT_RELEASE_BUILD"
+  },
+  "mission": {
+    "contract_duration_days": 30,
+    "min_safety_index_win": 85.0,
+    "target_experiments_win": 5,
+    "critical_deorbit_altitude_km": 250.0,
+    "initial_crew_count": 2,
+    "max_crew_count": 6,
+    "starter_modules": ["CORE", "NODE", "HAB"],
+    "max_performance_score": 1000,
+    "initial_performance_score": 900
+  },
+  "orbital_gnc": {
+    "orbit_duration_min": 90.0,
+    "sunlit_duration_min": 55.0,
+    "eclipse_duration_min": 35.0,
+    "nominal_altitude_km": 420.0,
+    "safe_min_altitude_km": 380.0,
+    "critical_altitude_km": 320.0,
+    "nominal_velocity_kms": 7.66,
+    "decay_rate_420km_m_day_per_ratio": 63.0,
+    "decay_rate_380km_m_day_per_ratio": 125.0,
+    "decay_rate_320km_m_day_per_ratio": 340.0,
+    "reboost_hydrazine_kg_per_ton_km": 0.25,
+    "debris_avoidance_hydrazine_kg_per_ton": 0.40,
+    "debris_avoidance_alt_bonus_min_km": 0.5,
+    "debris_avoidance_alt_bonus_max_km": 1.2
+  },
+  "power_eps": {
+    "battery_charge_efficiency": 0.90,
+    "battery_degradation_soc_threshold": 30.0,
+    "battery_overheat_threshold_c": 45.0,
+    "battery_overheat_derating_multiplier": 0.60,
+    "solar_folded_power_multiplier": 0.15,
+    "solar_efficiency_warning_threshold": 80.0,
+    "blackout_fatal_grace_sec": 1800
+  },
+  "thermal_atcs": {
+    "electric_to_heat_ratio": 1.00,
+    "cabin_air_heat_capacity_kwh_per_c_100m3": 0.16,
+    "cabin_temp_nominal_min_c": 18.0,
+    "cabin_temp_nominal_max_c": 26.0,
+    "cabin_temp_initial_c": 21.4,
+    "cabin_temp_fatal_min_c": 2.0,
+    "cabin_temp_fatal_max_c": 55.0,
+    "cabin_temp_fatal_grace_sec": 600,
+    "coolant_temp_max_c": 65.0,
+    "pump_throttle_min": 0.25,
+    "pump_throttle_max": 1.00
+  },
+  "life_support_eclss": {
+    "pressure_nominal_min_kpa": 98.0,
+    "pressure_nominal_max_kpa": 103.0,
+    "pressure_initial_kpa": 101.2,
+    "o2_partial_nominal_min_kpa": 19.0,
+    "o2_partial_nominal_max_kpa": 23.0,
+    "o2_partial_initial_kpa": 21.1,
+    "co2_warning_ppm": 1000.0,
+    "co2_penalty_ppm": 3000.0,
+    "co2_fatal_ppm": 5000.0,
+    "co2_fatal_grace_sec": 900,
+    "co2_initial_ppm": 680.0,
+    "water_electrolysis_l_per_kg_o2": 1.125,
+    "hab_co2_scrub_rate_kg_day": 7.8,
+    "hab_water_recycle_efficiency": 0.85,
+    "cryo_standby_o2_boiloff_kg_day": 2.5,
+    "hypoxia_warning_pressure_kpa": 70.0,
+    "hypoxia_stamina_drain_pct_hr": 20.0,
+    "suit_required_pressure_kpa": 60.0,
+    "suit_work_speed_penalty": 0.35,
+    "fatal_decompression_pressure_kpa": 40.0,
+    "fatal_decompression_grace_sec": 600
+  },
+  "crew": {
+    "o2_consume_rest_kg_day": 0.84,
+    "o2_consume_work_kg_day": 1.25,
+    "co2_produce_rest_kg_day": 1.00,
+    "co2_produce_work_kg_day": 1.50,
+    "water_consume_rest_l_day": 3.50,
+    "water_consume_work_l_day": 4.20,
+    "metabolic_heat_rest_kwt": 0.12,
+    "metabolic_heat_work_kwt": 0.25,
+    "stamina_recovery_hab_pct_hr": 25.0,
+    "stamina_drain_idle_pct_hr": 2.0,
+    "stamina_drain_internal_work_pct_hr": 10.0,
+    "stamina_drain_eva_work_pct_hr": 18.0,
+    "stamina_fatigue_threshold": 40.0,
+    "fatigue_work_speed_multiplier": 0.50,
+    "repair_rate_internal_pct_hr": 8.0,
+    "repair_rate_eva_pct_hr": 6.5,
+    "repair_spare_parts_kg_per_pct": 0.25
+  },
+  "research": {
+    "scilab_unmanned_pct_day": 10.0,
+    "scilab_manned_pct_day": 25.0,
+    "biolab_unmanned_pct_day": 8.0,
+    "biolab_manned_pct_day": 22.0,
+    "debris_burn_pause_hours": 2.0
+  },
+  "degradation_daily": {
+    "solar_cell_normal_pct": 0.4,
+    "solar_cell_storm_unfolded_pct": 3.0,
+    "solar_cell_storm_folded_pct": 1.5,
+    "atcs_eclss_full_load_pct": 1.2,
+    "hull_and_seals_pct": 0.2
+  },
+  "cargo_logistics": {
+    "resupply_interval_days": 7,
+    "standard_capacity_kg": 1200.0,
+    "emergency_capacity_kg": 750.0,
+    "emergency_delay_days": 1,
+    "reschedule_delay_min_days": 2,
+    "reschedule_delay_max_days": 4,
+    "emergency_score_penalty": 40,
+    "default_manifest": {
+      "o2_kg": 120.0,
+      "water_l": 300.0,
+      "hydrazine_kg": 500.0,
+      "spare_parts_kg": 280.0
+    }
+  }
+}

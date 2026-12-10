@@ -1,0 +1,226 @@
+{
+  "_meta": {
+    "config_id": "helios4_events",
+    "schema_version": 2,
+    "rules_profile": "official_standard",
+    "integrity_algorithm": "SHA256_SALTED",
+    "integrity_hash": "COMPUTE_AT_RELEASE_BUILD"
+  },
+  "director": {
+    "grace_period_days": 3,
+    "max_concurrent_events": 2,
+    "global_cooldown_hours": 18,
+    "evaluation_interval_hours": 6,
+    "weekly_escalation_rel_pct": 15.0,
+    "max_escalation_multiplier": 2.25,
+    "drought_protection_days_threshold": 5,
+    "drought_protection_bonus_pct_per_day": 2.0,
+    "drought_protection_max_bonus_pct": 12.0,
+    "block_eva_impact_during_solar_storm": true
+  },
+  "events": [
+    {
+      "id": "EVT_SOLAR_STORM",
+      "name": "Solar Radiation Storm",
+      "base_daily_probability": 0.06,
+      "lead_time_min": 45,
+      "lead_time_max": 45,
+      "duration_hours_min": 3,
+      "duration_hours_max": 8,
+      "cooldown_days": 5,
+      "targets": ["SOLAR", "CORE", "SENSORS", "CREW"],
+      "effects": {
+        "solar_degradation_unfolded_pct_day": 3.0,
+        "solar_degradation_folded_pct_day": 1.5,
+        "crew_stamina_drain_exposed_pct_hr": 18.0,
+        "crew_safety_penalty_exposed_pts_hr": 15.0,
+        "shelter_module_id": "CORE",
+        "lock_eva": true,
+        "telemetry_noise_pct": 8.0
+      }
+    },
+    {
+      "id": "EVT_MICROMETEOROID",
+      "name": "Micrometeoroid Impact",
+      "base_daily_probability": 0.05,
+      "drag_area_prob_per_m2": 0.0002,
+      "lead_time_min": 0,
+      "lead_time_max": 0,
+      "duration_hours_min": 0,
+      "duration_hours_max": 0,
+      "cooldown_days": 3,
+      "targets": ["ATCS", "SOLAR", "CORE", "PRESSURIZED_HULL"],
+      "impact_profiles": {
+        "radiator": {
+          "weight": 0.35,
+          "target_modules": ["ATCS", "CORE"],
+          "integrity_loss_min_pct": 25.0,
+          "integrity_loss_max_pct": 40.0,
+          "eva_required": true,
+          "repair_hours_min": 3.9,
+          "repair_hours_max": 6.2,
+          "spare_parts_min_kg": 6.25,
+          "spare_parts_max_kg": 10.0
+        },
+        "solar_array": {
+          "weight": 0.35,
+          "target_modules": ["SOLAR", "CORE"],
+          "efficiency_loss_min_pct": 15.0,
+          "efficiency_loss_max_pct": 25.0,
+          "eva_required": true,
+          "repair_hours_min": 2.3,
+          "repair_hours_max": 3.9,
+          "spare_parts_min_kg": 3.75,
+          "spare_parts_max_kg": 6.25
+        },
+        "pressurized_hull": {
+          "weight": 0.30,
+          "integrity_loss_min_pct": 20.0,
+          "integrity_loss_max_pct": 35.0,
+          "secondary_moderate_leak_chance": 0.60,
+          "eva_required": false,
+          "repair_hours_min": 2.5,
+          "repair_hours_max": 4.4,
+          "spare_parts_min_kg": 5.0,
+          "spare_parts_max_kg": 8.75
+        }
+      }
+    },
+    {
+      "id": "EVT_MICRO_LEAK",
+      "name": "Micro-Hull Leak",
+      "base_daily_probability": 0.06,
+      "low_integrity_threshold_pct": 80.0,
+      "low_integrity_bonus_prob_per_module": 0.03,
+      "detection_pressure_drop_kpa": 1.5,
+      "lead_time_min": 0,
+      "lead_time_max": 0,
+      "cooldown_days": 3,
+      "targets": ["PRESSURIZED_MODULE"],
+      "severities": {
+        "minor": {
+          "weight": 0.75,
+          "pressure_drop_kpa_hr": 2.5,
+          "o2_loss_kg_hr": 0.40,
+          "repair_hours": 1.5,
+          "spare_parts_kg": 3.0
+        },
+        "moderate": {
+          "weight": 0.25,
+          "pressure_drop_kpa_hr": 6.0,
+          "o2_loss_kg_hr": 1.10,
+          "repair_hours": 3.0,
+          "spare_parts_kg": 6.0
+        }
+      }
+    },
+    {
+      "id": "EVT_SPACE_DEBRIS",
+      "name": "Space Debris Conjunction",
+      "base_daily_probability": 0.05,
+      "lead_time_min": 45,
+      "lead_time_max": 90,
+      "cooldown_days": 4,
+      "targets": ["STATION"],
+      "effects": {
+        "collision_risk_min": 0.25,
+        "collision_risk_max": 0.45,
+        "avoidance_hydrazine_kg_per_ton": 0.40,
+        "avoidance_altitude_bonus_min_km": 0.5,
+        "avoidance_altitude_bonus_max_km": 1.2,
+        "avoidance_scilab_delay_hours": 2.0,
+        "collision_integrity_loss_min_pct": 55.0,
+        "collision_integrity_loss_max_pct": 80.0,
+        "collision_severe_leak_kpa_hr": 14.0,
+        "collision_severe_o2_loss_kg_hr": 2.8,
+        "collision_severe_repair_hours": 4.5,
+        "collision_severe_spare_parts_kg": 10.0,
+        "collision_local_power_cut": true,
+        "collision_crew_injury_stamina_loss_pct": 50.0
+      }
+    },
+    {
+      "id": "EVT_CARGO_DELAY",
+      "name": "Resupply Cargo Delay",
+      "schedule_trigger_probability": 0.18,
+      "lead_time_hours": 24,
+      "cooldown_days": 7,
+      "targets": ["NODE"],
+      "options": {
+        "reschedule": {
+          "delay_days_min": 2,
+          "delay_days_max": 4,
+          "cargo_capacity_kg": 1200.0,
+          "score_penalty": 0
+        },
+        "emergency_launch": {
+          "delay_days": 1,
+          "cargo_capacity_kg": 750.0,
+          "score_penalty": 40
+        }
+      }
+    }
+  ],
+  "orbit_scenarios": [
+    {
+      "id": "NOMINAL_420KM",
+      "name": "Nominal Orbit (420 km)",
+      "initial_altitude_km": 420.0,
+      "grace_period_days": 3,
+      "global_cooldown_hours": 18,
+      "max_concurrent_events": 2,
+      "multipliers": {
+        "EVT_SOLAR_STORM": 1.0,
+        "EVT_MICROMETEOROID": 1.0,
+        "EVT_MICRO_LEAK": 1.0,
+        "EVT_SPACE_DEBRIS": 1.0,
+        "EVT_CARGO_DELAY": 1.0
+      }
+    },
+    {
+      "id": "VERY_LOW_360KM",
+      "name": "Very Low Orbit (360 km)",
+      "initial_altitude_km": 360.0,
+      "grace_period_days": 2,
+      "global_cooldown_hours": 18,
+      "max_concurrent_events": 2,
+      "multipliers": {
+        "EVT_SOLAR_STORM": 0.8,
+        "EVT_MICROMETEOROID": 1.0,
+        "EVT_MICRO_LEAK": 1.2,
+        "EVT_SPACE_DEBRIS": 1.6,
+        "EVT_CARGO_DELAY": 0.6
+      }
+    },
+    {
+      "id": "HIGH_INCLINATION",
+      "name": "High Inclination Orbit (51.6+ deg)",
+      "initial_altitude_km": 420.0,
+      "grace_period_days": 2,
+      "global_cooldown_hours": 18,
+      "max_concurrent_events": 2,
+      "multipliers": {
+        "EVT_SOLAR_STORM": 2.0,
+        "EVT_MICROMETEOROID": 1.2,
+        "EVT_MICRO_LEAK": 1.0,
+        "EVT_SPACE_DEBRIS": 1.3,
+        "EVT_CARGO_DELAY": 1.3
+      }
+    },
+    {
+      "id": "VETERAN_CRISIS",
+      "name": "Crisis / Veteran Mode",
+      "initial_altitude_km": 410.0,
+      "grace_period_days": 1,
+      "global_cooldown_hours": 10,
+      "max_concurrent_events": 3,
+      "multipliers": {
+        "EVT_SOLAR_STORM": 1.5,
+        "EVT_MICROMETEOROID": 1.5,
+        "EVT_MICRO_LEAK": 1.5,
+        "EVT_SPACE_DEBRIS": 1.5,
+        "EVT_CARGO_DELAY": 1.5
+      }
+    }
+  ]
+}
