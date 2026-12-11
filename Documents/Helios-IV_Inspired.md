@@ -52,4 +52,4 @@ Alih-alih mengelola satu wahana, Anda menjadi **Grid Dispatch Director** yang me
 
 ---
 
-Dari ketiga konsep di atas, apakah ada satu yang paling menarik untuk kita bedah lebih dalam menjadi dokumen desain (*blueprint* subsistem & tata letak *MainForm*)?
+
