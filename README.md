@@ -34,3 +34,8 @@ This project is built from the ground up as a native desktop application, focusi
 
 ---
 *Note: This is an independent simulation project designed to model closed-ecosystem resource management and orbital mechanics.*
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 — see the [LICENSE](LICENSE) file for details.  
+*(Note: `BASS` audio library is subject to its own licensing terms by Un4seen Developments.)*
